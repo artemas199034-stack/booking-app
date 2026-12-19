@@ -20,8 +20,6 @@ else:
     DATA_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'app_data.json')
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
-MAX_API_URL = os.environ.get("MAX_API_URL", "https://platform-api2.max.ru/messages")
-MAX_AUTH_PREFIX = os.environ.get("MAX_AUTH_PREFIX", "")
 ADMIN_SECRET = os.environ.get("ADMIN_SECRET", "admin-9821")
 ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", ADMIN_SECRET)
 
@@ -95,7 +93,6 @@ def migrate_data(data):
         if "active" not in o: o["active"] = o.get("status") not in ("done", "rejected"); changed = True
         if "task_desc" not in o: o["task_desc"] = ""; changed = True
         if "unknown_volume" not in o: o["unknown_volume"] = False; changed = True
-        if "messages" not in o: o["messages"] = []; changed = True
         if "updated_at" not in o: o["updated_at"] = o.get("created", ""); changed = True
         if "change_log" not in o: o["change_log"] = []; changed = True
         if "read_by_admin" not in o: o["read_by_admin"] = True; changed = True
@@ -339,7 +336,6 @@ def api_create_order():
     order["travel_end"] = min(end_hour + travel_hours, 23)
     order["status"] = order.get("status", "confirmed")
     order["active"] = True
-    order["messages"] = []
     order["change_log"] = []
     order["read_by_admin"] = False
     order["created"] = now_iso()
@@ -412,31 +408,13 @@ def api_order_status(order_id):
         "travel_hours": o.get("travel_hours", 1), "hours": o.get("hours"),
         "status": o.get("status"), "active": o.get("active", True),
         "updated_at": o.get("updated_at", ""),
-        "address": o.get("address"),
-        "total": o.get("total"), "details": o.get("details"),
-        "city": o.get("city"), "name": o.get("name"), "phone": o.get("phone"),
-        "tasks": o.get("tasks", []), "messages": o.get("messages", []),
+        "address": o.get("address"), "total": o.get("total"),
+        "details": o.get("details"), "city": o.get("city"),
+        "name": o.get("name"), "phone": o.get("phone"),
+        "tasks": o.get("tasks", []),
         "service_name": o.get("service_name"), "variant_name": o.get("variant_name"),
         "change_log": o.get("change_log", [])
     })
-
-
-@app.route('/api/order-message', methods=['POST'])
-def api_order_message():
-    body = request.get_json() or {}
-    order_id = body.get("order_id"); text = (body.get("text") or "").strip()
-    sender = body.get("sender", "client")
-    if not order_id or not text: return jsonify({"error": "Нет данных"}), 400
-    data = load_data()
-    o = next((x for x in data.get("orders", []) if x.get("id") == order_id), None)
-    if not o: return jsonify({"error": "Заявка не найдена"}), 404
-    if "messages" not in o: o["messages"] = []
-    o["messages"].append({"sender": sender, "text": text[:2000], "time": now_iso()})
-    o["updated_at"] = o["messages"][-1]["time"]
-    if sender == "client":
-        o["read_by_admin"] = False
-    save_data(data)
-    return jsonify({"status": "ok"})
 
 
 @app.route('/api/support/send', methods=['POST'])
@@ -482,7 +460,7 @@ def api_support_list():
         client_orders = [o for o in orders if o.get("active", True) and o.get("phone") == c.get("phone")]
         result.append({
             "client_id": cid, "name": c.get("name", ""), "phone": c.get("phone", ""),
-            "last_msg": (c.get("messages") or [{}])[-1],
+            "messages": c.get("messages", []),
             "read_by_admin": c.get("read_by_admin", True),
             "updated_at": c.get("updated_at", ""),
             "active_order": client_orders[0] if client_orders else None
@@ -505,26 +483,6 @@ def api_support_read():
     return jsonify({"status": "ok"})
 
 
-@app.route('/api/admin-notifications', methods=['GET'])
-def api_admin_notifications():
-    if not is_admin_request(): return jsonify({"error": "Forbidden"}), 403
-    data = load_data()
-    unread_orders = [o for o in data.get("orders", []) if not o.get("read_by_admin", True)]
-    unread_chats = [c for cid, c in (data.get("chats") or {}).items() if not c.get("read_by_admin", True)]
-    return jsonify({"unread_orders": len(unread_orders), "unread_chats": len(unread_chats)})
-
-
-@app.route('/api/order/<int:order_id>/read', methods=['POST'])
-def api_order_read(order_id):
-    if not is_admin_request(): return jsonify({"error": "Forbidden"}), 403
-    data = load_data()
-    o = next((x for x in data.get("orders", []) if x.get("id") == order_id), None)
-    if o:
-        o["read_by_admin"] = True
-        save_data(data)
-    return jsonify({"status": "ok"})
-
-
 HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="ru">
 <head>
@@ -537,20 +495,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <meta name="apple-mobile-web-app-title" content="__TITLE__">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <style>
-:root {
-  --bg: #F3F4F6; --card: #FFFFFF; --text: #111827; --text-muted: #6B7280;
-  --border: #E5E7EB; --accent: #2563EB; --danger: #EF4444; --green: #D1FAE5;
-  --green-text: #065F46; --red-bg: #FEE2E2; --red-text: #991B1B;
-  --input-bg: #FFFFFF; --yellow: #FEF3C7; --yellow-text: #92400E;
-  --shadow: 0 1px 3px rgba(0,0,0,0.1); --gray-bg: #E5E7EB; --gray-text: #6B7280;
-}
-[data-theme="dark"] {
-  --bg: #0F172A; --card: #1E293B; --text: #F1F5F9; --text-muted: #94A3B8;
-  --border: #334155; --accent: #3B82F6; --danger: #EF4444; --green: #064E3B;
-  --green-text: #6EE7B7; --red-bg: #7F1D1D; --red-text: #FCA5A5;
-  --input-bg: #0F172A; --yellow: #78350F; --yellow-text: #FDE68A;
-  --shadow: 0 1px 3px rgba(0,0,0,0.4); --gray-bg: #334155; --gray-text: #94A3B8;
-}
+:root { --bg: #F3F4F6; --card: #FFFFFF; --text: #111827; --text-muted: #6B7280; --border: #E5E7EB; --accent: #2563EB; --danger: #EF4444; --green: #D1FAE5; --green-text: #065F46; --red-bg: #FEE2E2; --red-text: #991B1B; --input-bg: #FFFFFF; --yellow: #FEF3C7; --yellow-text: #92400E; --shadow: 0 1px 3px rgba(0,0,0,0.1); --gray-bg: #E5E7EB; --gray-text: #6B7280; }
+[data-theme="dark"] { --bg: #0F172A; --card: #1E293B; --text: #F1F5F9; --text-muted: #94A3B8; --border: #334155; --accent: #3B82F6; --danger: #EF4444; --green: #064E3B; --green-text: #6EE7B7; --red-bg: #7F1D1D; --red-text: #FCA5A5; --input-bg: #0F172A; --yellow: #78350F; --yellow-text: #FDE68A; --shadow: 0 1px 3px rgba(0,0,0,0.4); --gray-bg: #334155; --gray-text: #94A3B8; }
 * { box-sizing: border-box; margin: 0; padding: 0; }
 body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: var(--bg); color: var(--text); min-height: 100vh; transition: background 0.2s, color 0.2s; }
 .topbar { position: sticky; top: 0; z-index: 100; background: var(--card); border-bottom: 1px solid var(--border); padding: 10px 12px; display: flex; gap: 8px; align-items: center; justify-content: space-between; }
@@ -658,7 +604,7 @@ select:focus, input:focus, textarea:focus { border-color: var(--accent); }
 .task-head h4 { font-size: 14px; }
 .task-head button { background: var(--danger); color: #fff; border: none; border-radius: 6px; padding: 4px 10px; cursor: pointer; font-size: 12px; }
 .chat-box { border: 1px solid var(--border); border-radius: 12px; padding: 12px; margin-top: 12px; background: var(--bg); }
-.chat-msgs { max-height: 260px; overflow-y: auto; margin-bottom: 8px; display: flex; flex-direction: column; gap: 6px; }
+.chat-msgs { max-height: 300px; overflow-y: auto; margin-bottom: 8px; display: flex; flex-direction: column; gap: 6px; }
 .chat-msg { padding: 8px 10px; border-radius: 10px; font-size: 13px; max-width: 85%; word-break: break-word; }
 .chat-msg.client { background: var(--card); align-self: flex-start; border: 1px solid var(--border); }
 .chat-msg.admin { background: var(--accent); color: #fff; align-self: flex-end; }
@@ -702,7 +648,7 @@ let CLIENT = {
 };
 let SUCCESS_ORDER = null;
 let EDITING_ORDER = null;
-let ADMIN = { tab: 'orders', scheduleDate: '', weeklyDay: 0, copyBuffer: null, pollTimer: null, lastIds: new Set() };
+let ADMIN = { tab: 'orders', scheduleDate: '', weeklyDay: 0, copyBuffer: null, pollTimer: null };
 let MOVE_ORDER = null;
 let CLIENT_POLL = null;
 let SUPPORT_POLL = null;
@@ -737,7 +683,7 @@ async function loadData() {
   d.coefficients = d.coefficients || []; d.slot_statuses = d.slot_statuses || [];
   d.weekly_schedule = d.weekly_schedule || {}; d.cities = d.cities || [];
   d.orders = d.orders || []; d.services = d.services || []; d.schedule = d.schedule || {};
-  d.maxToken = d.maxToken || ""; d.maxChatId = d.maxChatId || ""; d.chats = d.chats || {};
+  d.chats = d.chats || {};
   DATA = d;
 }
 async function saveData() { await fetch('/api/data', { method: 'POST', headers: {'Content-Type': 'application/json', 'X-Admin-Token': ADMIN_TOKEN}, body: JSON.stringify(DATA) }); }
@@ -964,7 +910,6 @@ function renderSuccessScreen() {
   html += '<div class="row-item"><span>Дорога</span><b>+' + (o.travel_hours || 1) + ' ч.</b></div>';
   html += '<div class="row-item" style="border-top:1px solid var(--border);margin-top:8px;padding-top:10px;"><span>Итого</span><b style="color:var(--accent);font-size:17px;">' + o.total + ' ₽</b></div>';
   html += '</div>';
-  html += '<div class="chat-box" id="clientChatBox"><h3 style="font-size:14px;margin-bottom:8px;">💬 Чат по заявке</h3><div class="chat-msgs" id="clientChatMsgs"></div><div class="chat-input-row"><input type="text" id="clientChatInput" placeholder="Напишите вопрос..."><button class="btn btn-sm" onclick="sendClientMsg()">Отправить</button></div></div>';
   html += '<div style="display:flex;gap:8px;margin-top:12px;">';
   html += '<button class="btn btn-outline" style="flex:1;" onclick="editOrder()">✏️ Изменить</button>';
   html += '<button class="btn btn-red" style="flex:1;" onclick="cancelOrder()">❌ Отменить заявку</button>';
@@ -976,21 +921,7 @@ function renderSuccessScreen() {
   }
   html += '</div>';
   document.getElementById('clientView').innerHTML = html;
-  renderClientChatMsgs(o.messages || []);
   startClientPoll();
-}
-function renderClientChatMsgs(msgs) {
-  const el = document.getElementById('clientChatMsgs'); if (!el) return;
-  el.innerHTML = '';
-  msgs.forEach(m => { const d = document.createElement('div'); d.className = 'chat-msg ' + (m.sender === 'admin' ? 'admin' : 'client'); d.innerHTML = '<span class="who">' + (m.sender === 'admin' ? 'Админ' : 'Вы') + '</span>' + escapeHtml(m.text); el.appendChild(d); });
-  el.scrollTop = el.scrollHeight;
-}
-async function sendClientMsg() {
-  const inp = document.getElementById('clientChatInput'); if (!inp) return;
-  const text = inp.value.trim(); if (!text || !SUCCESS_ORDER) return;
-  inp.value = '';
-  await fetch('/api/order-message', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({order_id: SUCCESS_ORDER.id, text: text, sender: 'client'}) });
-  await refreshClientStatus(true);
 }
 async function editOrder() {
   if (!SUCCESS_ORDER) return;
@@ -1015,7 +946,6 @@ async function cancelOrder() {
   const res = await fetch('/api/order/' + SUCCESS_ORDER.id + '/cancel', { method: 'POST' });
   const j = await res.json();
   if (j.error) { alert(j.error); return; }
-  SUCCESS_ORDER.status = 'rejected';
   showBanner('Заявка отменена', '#EF4444');
   localStorage.removeItem('activeOrderId');
   SUCCESS_ORDER = null;
@@ -1028,13 +958,10 @@ async function refreshClientStatus(silent) {
     if (!res.ok) return;
     const st = await res.json();
     const oldStart = SUCCESS_ORDER.start_hour; const oldEnd = SUCCESS_ORDER.end_hour;
-    const oldMsgs = (SUCCESS_ORDER.messages || []).length;
     SUCCESS_ORDER.start_hour = st.start_hour; SUCCESS_ORDER.end_hour = st.end_hour;
-    SUCCESS_ORDER.status = st.status; SUCCESS_ORDER.messages = st.messages || [];
+    SUCCESS_ORDER.status = st.status;
     if ((st.start_hour !== oldStart || st.end_hour !== oldEnd) && !silent) { showBanner('⏰ Время изменено: ' + st.start_hour + ':00–' + st.end_hour + ':00', '#F59E0B'); beep(); sysNotify('Заявка #' + SUCCESS_ORDER.number, 'Время изменено'); }
-    if ((st.messages || []).length > oldMsgs) { const last = st.messages[st.messages.length - 1]; if (last.sender === 'admin') { beep(); if (!silent) { showBanner('💬 Сообщение от администратора', '#3B82F6'); sysNotify('Сообщение от администратора', last.text); } } }
     const tEl = document.getElementById('succTime'); if (tEl) tEl.textContent = st.start_hour + ':00 – ' + st.end_hour + ':00';
-    renderClientChatMsgs(st.messages || []);
     if ((st.status === 'done' || st.status === 'rejected') && SUCCESS_ORDER.status !== st.status) {
       SUCCESS_ORDER.status = st.status;
       showBanner(st.status === 'done' ? '✅ Заявка выполнена' : '❌ Заявка отменена', st.status === 'done' ? '#10B981' : '#EF4444');
@@ -1093,17 +1020,20 @@ async function submitOrder() {
     status: tasksPayload.some(t => t.service_id === 'custom') ? 'pending' : 'confirmed',
     total: calc.total,
     details: tasksPayload.map((t, i) => (i+1) + ') ' + t.details).join('; '),
-    tasks: tasksPayload, messages: [], change_log: [], read_by_admin: false
+    tasks: tasksPayload, change_log: [], read_by_admin: false
   };
   try {
     const resp = await submitOrderApi(order);
     if (resp.error) { alert('Ошибка: ' + resp.error); await loadData(); renderClient(); return; }
     if (EDITING_ORDER) {
       showBanner('✅ Заявка изменена', '#10B981');
+      const editId = EDITING_ORDER.id;
       EDITING_ORDER = null;
       await loadData();
-      const updated = (DATA.orders || []).find(o => o.id === resp.id) || null;
-      if (updated) { SUCCESS_ORDER = updated; localStorage.setItem('activeOrderId', updated.id); }
+      const res2 = await fetch('/api/order-status/' + editId);
+      const st = await res2.json();
+      SUCCESS_ORDER = { id: st.id, number: st.number, date: st.date, start_hour: st.start_hour, end_hour: st.end_hour, hours: st.hours, travel_hours: st.travel_hours, status: st.status, active: st.active, city: st.city, address: st.address, name: st.name, phone: st.phone, tasks: st.tasks || [], total: st.total, details: st.details, service_name: st.service_name, variant_name: st.variant_name };
+      localStorage.setItem('activeOrderId', SUCCESS_ORDER.id);
       renderClient();
     } else {
       order.id = resp.id; order.number = resp.number;
@@ -1114,6 +1044,7 @@ async function submitOrder() {
   } catch (e) { alert('Ошибка сети: ' + e.message); }
 }
 
+// ===== Админка =====
 function renderAdmin() {
   if (!DATA) return;
   if (!ADMIN.scheduleDate) ADMIN.scheduleDate = tomorrowStr();
@@ -1130,7 +1061,7 @@ function renderAdmin() {
   else if (ADMIN.tab === 'chat') html += renderAdminChatsTab();
   else if (ADMIN.tab === 'settings') html += renderAdminSettings();
   document.getElementById('adminView').innerHTML = html;
-  if (ADMIN.tab === 'orders') renderAdminOrderChats();
+  if (ADMIN.tab === 'chat') renderAdminChatsMsgs();
 }
 async function manualRefresh() { await loadData(); renderAdmin(); }
 function startAdminPoll() {
@@ -1140,13 +1071,18 @@ function startAdminPoll() {
     try {
       const oldIds = new Set((DATA.orders || []).map(o => o.id));
       const oldReads = {}; (DATA.orders || []).forEach(o => oldReads[o.id] = o.read_by_admin);
+      const oldChats = JSON.parse(JSON.stringify(DATA.chats || {}));
       await loadData();
       const newOrders = (DATA.orders || []).filter(o => !oldIds.has(o.id));
       if (newOrders.length) { newOrders.forEach(o => { beep(); showBanner('🆕 Новая заявка #' + o.number + ' — ' + (o.city || ''), '#10B981'); sysNotify('Новая заявка #' + o.number, (o.city || '') + ' / ' + (o.service_name || '')); }); renderAdmin(); }
       else {
         let needRender = false;
-        (DATA.orders || []).forEach(o => {
-          if (oldReads[o.id] === true && o.read_by_admin === false) { needRender = true; beep(); showBanner('✏️ Заявка #' + o.number + ' изменена клиентом', '#F59E0B'); sysNotify('Заявка #' + o.number, 'Изменена клиентом'); }
+        (DATA.orders || []).forEach(o => { if (oldReads[o.id] === true && o.read_by_admin === false) { needRender = true; beep(); showBanner('✏️ Заявка #' + o.number + ' изменена клиентом', '#F59E0B'); sysNotify('Заявка #' + o.number, 'Изменена клиентом'); } });
+        Object.keys(DATA.chats || {}).forEach(cid => {
+          const oldC = oldChats[cid]; const newC = DATA.chats[cid];
+          const oldLen = oldC ? (oldC.messages || []).length : 0;
+          const newLen = (newC.messages || []).length;
+          if (newLen > oldLen && (newC.messages[newLen - 1] || {}).sender === 'client') { needRender = true; beep(); showBanner('💬 Новое сообщение в чате', '#3B82F6'); sysNotify('Новое сообщение', newC.messages[newLen - 1].text); }
         });
         if (needRender) renderAdmin();
       }
@@ -1168,19 +1104,15 @@ function renderAdminOrders() {
   orders.forEach(o => {
     const st = o.status || 'confirmed';
     const unread = o.read_by_admin === false;
-    let tasksHtml = '';
-    const tasks = o.tasks || [];
-    if (tasks.length > 1) {
-      tasksHtml = '<div style="margin:6px 0;">';
-      tasks.forEach((t, i) => { tasksHtml += '<div class="order-line">' + (i+1) + ') ' + escapeHtml(t.service_name) + ' — ' + escapeHtml(t.details) + '</div>'; });
-      tasksHtml += '</div>';
-    }
     let changesHtml = '';
     if (o.change_log && o.change_log.length) {
       changesHtml = '<div style="margin-top:6px;">';
       o.change_log.forEach(c => { changesHtml += '<div class="change-item">⚠ ' + escapeHtml(c.text) + ' <span style="opacity:0.7;font-size:11px;">(' + (c.by === 'client' ? 'клиент' : 'админ') + ')</span></div>'; });
       changesHtml += '</div>';
     }
+    const tasks = o.tasks || [];
+    let tasksHtml = '';
+    if (tasks.length > 1) { tasksHtml = '<div style="margin:6px 0;">'; tasks.forEach((t, i) => { tasksHtml += '<div class="order-line">' + (i+1) + ') ' + escapeHtml(t.service_name) + ' — ' + escapeHtml(t.details) + '</div>'; }); tasksHtml += '</div>'; }
     let photosHtml = ''; let allPhotos = [];
     if (tasks.length) tasks.forEach(t => { if (t.photos) allPhotos.push(...t.photos); });
     else if (o.photos) allPhotos = o.photos;
@@ -1205,9 +1137,6 @@ function renderAdminOrders() {
   });
   return html;
 }
-function renderAdminOrderChats() {
-  // Общий чат теперь на отдельной вкладке "Чат", поэтому на карточках не дублируем.
-}
 async function markRead(id) { await fetch('/api/order/' + id + '/read', { method: 'POST', headers: {'X-Admin-Token': ADMIN_TOKEN} }); await loadData(); renderAdmin(); }
 async function confirmOrder(id) { const o = DATA.orders.find(x => x.id === id); if (!o) return; o.status = 'confirmed'; await saveData(); renderAdmin(); }
 async function markDone(id) { const o = DATA.orders.find(x => x.id === id); if (!o) return; o.status = 'done'; o.active = false; o.updated_at = new Date().toISOString(); await saveData(); renderAdmin(); }
@@ -1222,24 +1151,10 @@ function renderAdminSchedule() {
   html += '</div></div>';
   return html;
 }
-async function toggleSlot(hour) {
-  const dateKey = ADMIN.scheduleDate;
-  if (!DATA.schedule) DATA.schedule = {};
-  if (!DATA.schedule[dateKey]) DATA.schedule[dateKey] = {};
-  const cur = DATA.schedule[dateKey][hour];
-  if (cur === 'closed') { delete DATA.schedule[dateKey][hour]; delete DATA.schedule[dateKey][hour + '_status']; }
-  else DATA.schedule[dateKey][hour] = 'closed';
-  await saveData(); renderAdmin();
-}
+async function toggleSlot(hour) { const dateKey = ADMIN.scheduleDate; if (!DATA.schedule) DATA.schedule = {}; if (!DATA.schedule[dateKey]) DATA.schedule[dateKey] = {}; const cur = DATA.schedule[dateKey][hour]; if (cur === 'closed') { delete DATA.schedule[dateKey][hour]; delete DATA.schedule[dateKey][hour + '_status']; } else DATA.schedule[dateKey][hour] = 'closed'; await saveData(); renderAdmin(); }
 async function openAll() { if (!DATA.schedule) DATA.schedule = {}; DATA.schedule[ADMIN.scheduleDate] = {}; await saveData(); renderAdmin(); }
 async function closeAll() { if (!DATA.schedule) DATA.schedule = {}; DATA.schedule[ADMIN.scheduleDate] = {}; for (let h = 5; h <= 23; h++) DATA.schedule[ADMIN.scheduleDate][h] = 'closed'; await saveData(); renderAdmin(); }
-function openSlotStatusMenu(hour) {
-  const statuses = DATA.slot_statuses || [];
-  let html = '<div class="modal-bg" onclick="closeModal(event)"><div class="modal" onclick="event.stopPropagation()"><h3>Слот ' + hour + ':00</h3>';
-  statuses.forEach(s => { html += '<button class="btn btn-outline" style="text-align:left;margin-bottom:6px;" onclick="applySlotStatus(' + hour + ', \'' + s.id + '\')">' + escapeHtml(s.label) + '</button>'; });
-  html += '<button class="btn btn-gray" style="width:100%;margin-bottom:8px;" onclick="removeSlotStatus(' + hour + ')">Открыть</button><button class="btn btn-outline" style="width:100%;" onclick="closeModal()">Отмена</button></div></div>';
-  document.getElementById('modalRoot').innerHTML = html;
-}
+function openSlotStatusMenu(hour) { const statuses = DATA.slot_statuses || []; let html = '<div class="modal-bg" onclick="closeModal(event)"><div class="modal" onclick="event.stopPropagation()"><h3>Слот ' + hour + ':00</h3>'; statuses.forEach(s => { html += '<button class="btn btn-outline" style="text-align:left;margin-bottom:6px;" onclick="applySlotStatus(' + hour + ', \'' + s.id + '\')">' + escapeHtml(s.label) + '</button>'; }); html += '<button class="btn btn-gray" style="width:100%;margin-bottom:8px;" onclick="removeSlotStatus(' + hour + ')">Открыть</button><button class="btn btn-outline" style="width:100%;" onclick="closeModal()">Отмена</button></div></div>'; document.getElementById('modalRoot').innerHTML = html; }
 async function applySlotStatus(hour, statusId) { if (!DATA.schedule) DATA.schedule = {}; if (!DATA.schedule[ADMIN.scheduleDate]) DATA.schedule[ADMIN.scheduleDate] = {}; DATA.schedule[ADMIN.scheduleDate][hour] = 'closed'; DATA.schedule[ADMIN.scheduleDate][hour + '_status'] = statusId; await saveData(); closeModal(); renderAdmin(); }
 async function removeSlotStatus(hour) { if (DATA.schedule && DATA.schedule[ADMIN.scheduleDate]) { delete DATA.schedule[ADMIN.scheduleDate][hour]; delete DATA.schedule[ADMIN.scheduleDate][hour + '_status']; } await saveData(); closeModal(); renderAdmin(); }
 function closeModal(e) { if (e && e.target !== e.currentTarget) return; document.getElementById('modalRoot').innerHTML = ''; }
@@ -1267,35 +1182,21 @@ function renderMoveModal() {
   html += '<div style="display:flex;gap:8px;margin-top:12px;"><button class="btn" style="flex:1;" onclick="saveMove()"' + (MOVE_ORDER.startHour === null ? ' disabled' : '') + '>Сохранить</button><button class="btn btn-outline" style="flex:1;" onclick="closeModal()">Отмена</button></div></div></div>';
   document.getElementById('modalRoot').innerHTML = html;
 }
-function findContiguousFreeExcluding(slots, start, n, excludeOrderId) {
-  if (start < 5 || start + n - 1 > 23) return false;
-  for (let i = 0; i < n; i++) { const st = slots[start + i]; if ((st.type === 'busy' || st.type === 'travel') && st.order.id === excludeOrderId) continue; if (st.type !== 'free') return false; }
-  return true;
-}
-async function saveMove() {
-  if (!MOVE_ORDER || MOVE_ORDER.startHour === null) return;
-  const o = DATA.orders.find(x => x.id === MOVE_ORDER.orderId); if (!o) return;
-  o.date = MOVE_ORDER.date; o.city = MOVE_ORDER.city;
-  o.start_hour = MOVE_ORDER.startHour; o.end_hour = MOVE_ORDER.startHour + o.hours;
-  o.travel_hours = getTravelHours(MOVE_ORDER.city);
-  o.travel_end = Math.min(o.end_hour + o.travel_hours, 23);
-  o.updated_at = new Date().toISOString();
-  await saveData(); MOVE_ORDER = null; closeModal(); renderAdmin();
-}
+function findContiguousFreeExcluding(slots, start, n, excludeOrderId) { if (start < 5 || start + n - 1 > 23) return false; for (let i = 0; i < n; i++) { const st = slots[start + i]; if ((st.type === 'busy' || st.type === 'travel') && st.order.id === excludeOrderId) continue; if (st.type !== 'free') return false; } return true; }
+async function saveMove() { if (!MOVE_ORDER || MOVE_ORDER.startHour === null) return; const o = DATA.orders.find(x => x.id === MOVE_ORDER.orderId); if (!o) return; o.date = MOVE_ORDER.date; o.city = MOVE_ORDER.city; o.start_hour = MOVE_ORDER.startHour; o.end_hour = MOVE_ORDER.startHour + o.hours; o.travel_hours = getTravelHours(MOVE_ORDER.city); o.travel_end = Math.min(o.end_hour + o.travel_hours, 23); o.updated_at = new Date().toISOString(); await saveData(); MOVE_ORDER = null; closeModal(); renderAdmin(); }
+
+// ===== Общий чат (админ) =====
 function renderAdminChatsTab() {
   let html = '<div class="card"><h4>Чаты с клиентами</h4>';
   const chats = DATA.chats || {};
   const list = Object.values(chats).sort((a, b) => (b.updated_at || '').localeCompare(a.updated_at || ''));
   if (!list.length) return html + '<div class="order-line">Пока нет сообщений</div></div>';
   list.forEach(c => {
-    const last = (c.messages || [])[(c.messages || []).length - 1] || {};
     const unread = c.read_by_admin === false;
     const clientOrders = (DATA.orders || []).filter(o => o.active && o.phone === c.phone);
     const order = clientOrders[0];
     html += '<div class="order-card" style="margin-top:10px;">';
-    html += '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">';
-    html += '<b>' + escapeHtml(c.name || 'Клиент') + '</b>' + (unread ? '<span style="background:#EF4444;color:#fff;font-size:10px;padding:2px 6px;border-radius:6px;">НОВОЕ</span>' : '');
-    html += '</div>';
+    html += '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;"><b>' + escapeHtml(c.name || 'Клиент') + '</b>' + (unread ? '<span style="background:#EF4444;color:#fff;font-size:10px;padding:2px 6px;border-radius:6px;">НОВОЕ</span>' : '') + '</div>';
     html += '<div class="order-line" style="font-size:12px;color:var(--text-muted);">Тел: ' + escapeHtml(c.phone || '—') + '</div>';
     if (order) html += '<div class="change-item">📋 Заявка #' + order.number + ': ' + fmtDate(order.date) + ' ' + order.start_hour + ':00–' + order.end_hour + ':00 (' + order.status + ')</div>';
     html += '<div class="chat-box"><div class="chat-msgs" id="chatMsgs_' + c.client_id + '"></div>';
@@ -1359,7 +1260,7 @@ function renderAdminSettings() {
 }
 async function addCity() { const nameEl = document.getElementById('newCityName'); const feeEl = document.getElementById('newCityFee'); if (!nameEl || !feeEl) return; const name = nameEl.value.trim(); const fee = parseFloat(feeEl.value) || 0; if (!name || DATA.cities.some(c => c.name === name)) return; DATA.cities.push({name: name, fee: fee, travel_hours: 1, service_ids: []}); await saveData(); renderAdmin(); }
 
-// ==== Общий чат поддержки (клиент) ====
+// ===== Общий чат (клиент) =====
 function openClientSupport() {
   let html = '<div class="modal-bg" onclick="closeModal(event)"><div class="modal" onclick="event.stopPropagation()">';
   html += '<h3>💬 Поддержка</h3>';
@@ -1376,6 +1277,7 @@ async function loadSupportMsgs() {
   try {
     const res = await fetch('/api/support/' + CLIENT_ID);
     const d = await res.json();
+    const oldCount = el.children.length;
     el.innerHTML = '';
     (d.messages || []).forEach(m => {
       const div = document.createElement('div');
@@ -1384,6 +1286,10 @@ async function loadSupportMsgs() {
       el.appendChild(div);
     });
     el.scrollTop = el.scrollHeight;
+    if ((d.messages || []).length > oldCount && oldCount > 0) {
+      const last = d.messages[d.messages.length - 1];
+      if (last.sender === 'admin') { beep(); showBanner('💬 Ответ поддержки', '#3B82F6'); sysNotify('Ответ поддержки', last.text); }
+    }
   } catch (e) {}
 }
 async function sendSupportMsg() {
@@ -1417,7 +1323,7 @@ async function init() {
         if (res.ok) {
           const st = await res.json();
           if (st.active) {
-            SUCCESS_ORDER = { id: st.id, number: st.number, date: st.date, start_hour: st.start_hour, end_hour: st.end_hour, hours: st.hours, travel_hours: st.travel_hours, status: st.status, active: st.active, city: st.city, address: st.address, name: st.name, phone: st.phone, tasks: st.tasks || [], messages: st.messages || [], total: st.total, details: st.details, service_name: st.service_name, variant_name: st.variant_name };
+            SUCCESS_ORDER = { id: st.id, number: st.number, date: st.date, start_hour: st.start_hour, end_hour: st.end_hour, hours: st.hours, travel_hours: st.travel_hours, status: st.status, active: st.active, city: st.city, address: st.address, name: st.name, phone: st.phone, tasks: st.tasks || [], total: st.total, details: st.details, service_name: st.service_name, variant_name: st.variant_name };
           } else {
             localStorage.removeItem('activeOrderId');
           }
@@ -1425,14 +1331,9 @@ async function init() {
       } catch (e) {}
     }
     renderClient();
-    if (ADMIN.tab === 'chat') renderAdminChatsMsgs();
   }
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
 }
-setInterval(async () => {
-  if (!IS_ADMIN || ADMIN.tab !== 'chat') return;
-  try { await loadData(); renderAdminChatsMsgs(); } catch (e) {}
-}, 5000);
 init();
 </script>
 </body>
