@@ -31,8 +31,6 @@ def get_default_data():
             {"name": "Покровка", "fee": 300, "travel_hours": 1, "service_ids": []}
         ],
         "min_order": 1000,
-        "maxToken": "",
-        "maxChatId": "",
         "coefficients": [
             {"id": "c1", "name": "Ночной тариф", "multiplier": 1.5, "color": "yellow",
              "hours": [5, 6, 20, 21, 22, 23], "days": [0, 1, 2, 3, 4, 5, 6]}
@@ -65,7 +63,8 @@ def get_default_data():
         ],
         "orders": [],
         "schedule": {},
-        "chats": {}
+        "chats": {},
+        "reviews": []
     }
 
 
@@ -82,10 +81,9 @@ def migrate_data(data):
     if "coefficients" not in data: data["coefficients"] = get_default_data()["coefficients"]; changed = True
     if "slot_statuses" not in data: data["slot_statuses"] = get_default_data()["slot_statuses"]; changed = True
     if "weekly_schedule" not in data: data["weekly_schedule"] = {}; changed = True
-    if "maxToken" not in data: data["maxToken"] = ""; changed = True
-    if "maxChatId" not in data: data["maxChatId"] = ""; changed = True
     if "services" not in data: data["services"] = get_default_data()["services"]; changed = True
     if "chats" not in data: data["chats"] = {}; changed = True
+    if "reviews" not in data: data["reviews"] = []; changed = True
     for o in data.get("orders", []):
         if "city_fee" not in o: o["city_fee"] = 0; changed = True
         if "photos" not in o: o["photos"] = []; changed = True
@@ -241,8 +239,8 @@ def manifest():
         "name": "Заказ услуг", "short_name": "Услуги", "start_url": "/",
         "display": "standalone", "background_color": "#F3F4F6", "theme_color": "#2563EB",
         "icons": [
-            {"src": "/icon-192.png", "sizes": "192x192", "type": "image/svg+xml"},
-            {"src": "/icon-512.png", "sizes": "512x512", "type": "image/svg+xml"}
+            {"src": "/icon-client-192.png", "sizes": "192x192", "type": "image/svg+xml"},
+            {"src": "/icon-client-512.png", "sizes": "512x512", "type": "image/svg+xml"}
         ]
     })
 
@@ -253,8 +251,8 @@ def manifest_admin():
         "start_url": "/" + ADMIN_SECRET, "display": "standalone",
         "background_color": "#0F172A", "theme_color": "#2563EB",
         "icons": [
-            {"src": "/icon-192.png", "sizes": "192x192", "type": "image/svg+xml"},
-            {"src": "/icon-512.png", "sizes": "512x512", "type": "image/svg+xml"}
+            {"src": "/icon-admin-192.png", "sizes": "192x192", "type": "image/svg+xml"},
+            {"src": "/icon-admin-512.png", "sizes": "512x512", "type": "image/svg+xml"}
         ]
     })
 
@@ -270,12 +268,21 @@ def sw():
     )
     return js, 200, {'Content-Type': 'application/javascript'}
 
-@app.route('/icon-192.png')
-@app.route('/icon-512.png')
-def icon():
+@app.route('/icon-client-192.png')
+@app.route('/icon-client-512.png')
+def icon_client():
     svg = '''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192">
       <rect width="192" height="192" fill="#2563EB" rx="40"/>
       <text x="96" y="130" font-size="100" text-anchor="middle" fill="#fff" font-family="Arial">🏠</text>
+    </svg>'''
+    return svg, 200, {'Content-Type': 'image/svg+xml'}
+
+@app.route('/icon-admin-192.png')
+@app.route('/icon-admin-512.png')
+def icon_admin():
+    svg = '''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192">
+      <rect width="192" height="192" fill="#0F172A" rx="40"/>
+      <text x="96" y="130" font-size="100" text-anchor="middle" fill="#F59E0B" font-family="Arial">⚙️</text>
     </svg>'''
     return svg, 200, {'Content-Type': 'image/svg+xml'}
 
@@ -284,7 +291,7 @@ def icon():
 def api_get_data():
     data = load_data()
     if not is_admin_request():
-        safe = {k: v for k, v in data.items() if k not in ("orders", "maxToken", "maxChatId", "chats")}
+        safe = {k: v for k, v in data.items() if k not in ("orders", "chats")}
         safe_orders = []
         for o in data.get("orders", []):
             if not o.get("active", True): continue
@@ -292,7 +299,8 @@ def api_get_data():
                 "id": o.get("id"), "number": o.get("number"), "date": o.get("date"),
                 "start_hour": o.get("start_hour"), "end_hour": o.get("end_hour"),
                 "travel_hours": o.get("travel_hours", 1), "travel_end": o.get("travel_end"),
-                "hours": o.get("hours")
+                "hours": o.get("hours"), "city": o.get("city"), "name": o.get("name"),
+                "phone": o.get("phone")
             })
         safe["orders_busy"] = safe_orders
         return jsonify(safe)
@@ -343,7 +351,6 @@ def api_create_order():
     orders.append(order)
     data["orders"] = orders
     save_data(data)
-    print(f"[ORDER] Создана заявка #{new_id}")
     return jsonify({"status": "ok", "id": new_id, "number": new_id})
 
 
@@ -483,6 +490,50 @@ def api_support_read():
     return jsonify({"status": "ok"})
 
 
+@app.route('/api/reviews', methods=['GET'])
+def api_reviews_list():
+    data = load_data()
+    return jsonify({"reviews": data.get("reviews", [])})
+
+
+@app.route('/api/review', methods=['POST'])
+def api_review_add():
+    body = request.get_json() or {}
+    order_id = body.get("order_id")
+    rating = int(body.get("rating") or 0)
+    text = (body.get("text") or "").strip()[:1000]
+    photos = body.get("photos") or []
+    if not order_id or rating < 1 or rating > 5:
+        return jsonify({"error": "Нужна оценка 1–5"}), 400
+    if len(photos) > 3: photos = photos[:3]
+    data = load_data()
+    o = next((x for x in data.get("orders", []) if x.get("id") == order_id), None)
+    if not o: return jsonify({"error": "Заявка не найдена"}), 404
+    if o.get("status") != "done": return jsonify({"error": "Отзыв только после выполнения"}), 400
+    if any(r.get("order_id") == order_id for r in data.get("reviews", [])):
+        return jsonify({"error": "Отзыв уже оставлен"}), 400
+    rev = {
+        "id": max([r.get("id", 0) for r in data.get("reviews", [])], default=0) + 1,
+        "order_id": order_id, "order_number": o.get("number"),
+        "rating": rating, "text": text, "photos": photos,
+        "name": o.get("name", ""), "city": o.get("city", ""),
+        "service": o.get("service_name", ""),
+        "created": now_iso()
+    }
+    data.setdefault("reviews", []).append(rev)
+    save_data(data)
+    return jsonify({"status": "ok", "id": rev["id"]})
+
+
+@app.route('/api/review/<int:rev_id>', methods=['DELETE'])
+def api_review_delete(rev_id):
+    if not is_admin_request(): return jsonify({"error": "Forbidden"}), 403
+    data = load_data()
+    data["reviews"] = [r for r in data.get("reviews", []) if r.get("id") != rev_id]
+    save_data(data)
+    return jsonify({"status": "ok"})
+
+
 HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="ru">
 <head>
@@ -495,15 +546,15 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <meta name="apple-mobile-web-app-title" content="__TITLE__">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <style>
-:root { --bg: #F3F4F6; --card: #FFFFFF; --text: #111827; --text-muted: #6B7280; --border: #E5E7EB; --accent: #2563EB; --danger: #EF4444; --green: #D1FAE5; --green-text: #065F46; --red-bg: #FEE2E2; --red-text: #991B1B; --input-bg: #FFFFFF; --yellow: #FEF3C7; --yellow-text: #92400E; --shadow: 0 1px 3px rgba(0,0,0,0.1); --gray-bg: #E5E7EB; --gray-text: #6B7280; }
-[data-theme="dark"] { --bg: #0F172A; --card: #1E293B; --text: #F1F5F9; --text-muted: #94A3B8; --border: #334155; --accent: #3B82F6; --danger: #EF4444; --green: #064E3B; --green-text: #6EE7B7; --red-bg: #7F1D1D; --red-text: #FCA5A5; --input-bg: #0F172A; --yellow: #78350F; --yellow-text: #FDE68A; --shadow: 0 1px 3px rgba(0,0,0,0.4); --gray-bg: #334155; --gray-text: #94A3B8; }
+:root { --bg: #F3F4F6; --card: #FFFFFF; --text: #111827; --text-muted: #6B7280; --border: #E5E7EB; --accent: #2563EB; --danger: #EF4444; --green: #D1FAE5; --green-text: #065F46; --red-bg: #FEE2E2; --red-text: #991B1B; --input-bg: #FFFFFF; --yellow: #FEF3C7; --yellow-text: #92400E; --shadow: 0 2px 8px rgba(0,0,0,0.08); --gray-bg: #E5E7EB; --gray-text: #6B7280; }
+[data-theme="dark"] { --bg: #0F172A; --card: #1E293B; --text: #F1F5F9; --text-muted: #94A3B8; --border: #334155; --accent: #3B82F6; --danger: #EF4444; --green: #064E3B; --green-text: #6EE7B7; --red-bg: #7F1D1D; --red-text: #FCA5A5; --input-bg: #0F172A; --yellow: #78350F; --yellow-text: #FDE68A; --shadow: 0 2px 8px rgba(0,0,0,0.4); --gray-bg: #334155; --gray-text: #94A3B8; }
 * { box-sizing: border-box; margin: 0; padding: 0; }
 body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: var(--bg); color: var(--text); min-height: 100vh; transition: background 0.2s, color 0.2s; }
 .topbar { position: sticky; top: 0; z-index: 100; background: var(--card); border-bottom: 1px solid var(--border); padding: 10px 12px; display: flex; gap: 8px; align-items: center; justify-content: space-between; }
 .brand { font-size: 16px; font-weight: 700; color: var(--text); }
 .theme-btn { width: 40px; height: 40px; border-radius: 10px; border: 1px solid var(--border); background: var(--card); color: var(--text); font-size: 18px; cursor: pointer; display: flex; align-items: center; justify-content: center; }
 .container { max-width: 720px; margin: 0 auto; padding: 16px 12px 100px; }
-.card { background: var(--card); border-radius: 14px; padding: 16px; margin-bottom: 14px; box-shadow: var(--shadow); border: 1px solid var(--border); }
+.card { background: var(--card); border-radius: 16px; padding: 16px; margin-bottom: 14px; box-shadow: var(--shadow); border: 1px solid var(--border); }
 .card h3 { font-size: 16px; margin-bottom: 12px; color: var(--text); }
 .step-num { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; border-radius: 50%; background: var(--accent); color: #fff; font-size: 13px; font-weight: 700; margin-right: 8px; }
 label { display: block; font-size: 13px; color: var(--text-muted); margin-bottom: 6px; font-weight: 500; }
@@ -519,7 +570,7 @@ select:focus, input:focus, textarea:focus { border-color: var(--accent); }
 .btn-gray { background: var(--text-muted); }
 .btn-outline { background: var(--card); color: var(--text); border: 1px solid var(--border); }
 .slots-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
-.slot { position: relative; padding: 9px 2px; border-radius: 9px; border: 1px solid var(--border); background: var(--green); color: var(--green-text); font-size: 13px; font-weight: 600; cursor: pointer; text-align: center; transition: all 0.15s; user-select: none; min-height: 40px; display: flex; flex-direction: column; align-items: center; justify-content: center; }
+.slot { position: relative; padding: 9px 2px; border-radius: 10px; border: 1px solid var(--border); background: var(--green); color: var(--green-text); font-size: 13px; font-weight: 600; cursor: pointer; text-align: center; transition: all 0.15s; user-select: none; min-height: 40px; display: flex; flex-direction: column; align-items: center; justify-content: center; }
 .slot:hover { transform: translateY(-1px); }
 .slot.busy { background: var(--red-bg); color: var(--red-text); cursor: not-allowed; opacity: 0.8; }
 .slot.selected { background: var(--accent); color: #fff; border-color: var(--accent); }
@@ -544,7 +595,7 @@ select:focus, input:focus, textarea:focus { border-color: var(--accent); }
 .admin-tabs { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 4px; margin-bottom: 14px; -webkit-overflow-scrolling: touch; }
 .admin-tabs button { white-space: nowrap; padding: 9px 16px; border-radius: 10px; border: 1px solid var(--border); background: var(--card); color: var(--text-muted); font-size: 14px; font-weight: 600; cursor: pointer; flex-shrink: 0; }
 .admin-tabs button.active { background: var(--accent); color: #fff; border-color: var(--accent); }
-.order-card { background: var(--card); border-radius: 12px; padding: 14px; margin-bottom: 12px; border: 1px solid var(--border); box-shadow: var(--shadow); }
+.order-card { background: var(--card); border-radius: 14px; padding: 14px; margin-bottom: 12px; border: 1px solid var(--border); box-shadow: var(--shadow); }
 .order-head { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 8px; gap: 8px; }
 .order-num { font-weight: 700; font-size: 16px; color: var(--accent); }
 .order-date { font-size: 12px; color: var(--text-muted); text-align: right; line-height: 1.4; }
@@ -554,7 +605,7 @@ select:focus, input:focus, textarea:focus { border-color: var(--accent); }
 .status-badge { display: inline-block; padding: 3px 9px; border-radius: 6px; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.3px; }
 .status-pending { background: #FEF3C7; color: #92400E; } .status-confirmed { background: #D1FAE5; color: #065F46; } .status-rejected { background: #FEE2E2; color: #991B1B; } .status-done { background: #DBEAFE; color: #1E40AF; }
 [data-theme="dark"] .status-pending { background: #78350F; color: #FDE68A; } [data-theme="dark"] .status-confirmed { background: #064E3B; color: #6EE7B7; } [data-theme="dark"] .status-rejected { background: #7F1D1D; color: #FCA5A5; } [data-theme="dark"] .status-done { background: #1E3A8A; color: #BFDBFE; }
-.service-card { background: var(--card); border-radius: 12px; padding: 14px; margin-bottom: 12px; border: 1px solid var(--border); box-shadow: var(--shadow); }
+.service-card { background: var(--card); border-radius: 14px; padding: 14px; margin-bottom: 12px; border: 1px solid var(--border); box-shadow: var(--shadow); }
 .service-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
 .service-head h4 { font-size: 15px; }
 .variant-row { display: grid; grid-template-columns: 1fr 80px 70px 70px 30px; gap: 6px; margin-bottom: 8px; align-items: center; }
@@ -567,6 +618,7 @@ select:focus, input:focus, textarea:focus { border-color: var(--accent); }
 .city-chip input.fee-input { width: 70px; padding: 6px 8px; font-size: 13px; border-radius: 8px; }
 .city-chip .fee-suffix { font-size: 12px; color: var(--text-muted); }
 .city-chip button { background: var(--danger); color: #fff; border: none; border-radius: 6px; width: 24px; height: 24px; cursor: pointer; font-size: 14px; flex-shrink: 0; }
+.city-chip button.svc-btn { background: var(--accent); width: auto; padding: 4px 8px; font-size: 12px; height: auto; }
 .counter { display: flex; align-items: center; justify-content: center; gap: 12px; background: var(--bg); border-radius: 10px; padding: 10px; border: 1px solid var(--border); }
 .counter button { width: 40px; height: 40px; border-radius: 10px; border: none; background: var(--accent); color: #fff; font-size: 20px; font-weight: 700; cursor: pointer; line-height: 1; }
 .counter button:disabled { background: var(--gray-bg); color: var(--gray-text); cursor: not-allowed; opacity: 0.6; }
@@ -613,9 +665,17 @@ select:focus, input:focus, textarea:focus { border-color: var(--accent); }
 .chat-input-row input { flex: 1; }
 .notify-banner { position: fixed; top: 60px; left: 50%; transform: translateX(-50%); background: #10B981; color: #fff; padding: 12px 18px; border-radius: 12px; font-weight: 600; z-index: 2000; box-shadow: 0 4px 20px rgba(0,0,0,0.3); max-width: 90%; text-align: center; }
 .support-fab { position: fixed; bottom: 20px; right: 20px; z-index: 500; background: var(--accent); color: #fff; border: none; border-radius: 50%; width: 56px; height: 56px; font-size: 26px; cursor: pointer; box-shadow: 0 4px 12px rgba(0,0,0,0.3); }
-.unread-dot { position: absolute; top: 4px; right: 4px; width: 10px; height: 10px; background: #EF4444; border-radius: 50%; }
 .change-item { background: var(--yellow); color: var(--yellow-text); padding: 6px 10px; border-radius: 8px; margin-top: 6px; font-size: 13px; }
 .read-btn { background: #F59E0B; color: #fff; border: none; padding: 4px 10px; border-radius: 6px; font-size: 12px; font-weight: 600; cursor: pointer; margin-left: 8px; }
+.search-bar { display: flex; gap: 6px; margin-bottom: 10px; }
+.search-bar input { flex: 1; padding: 9px 12px; border-radius: 10px; border: 1px solid var(--border); background: var(--input-bg); color: var(--text); font-size: 14px; }
+.filter-row { display: flex; gap: 6px; overflow-x: auto; margin-bottom: 10px; padding-bottom: 4px; }
+.filter-row button { white-space: nowrap; padding: 6px 12px; border-radius: 8px; border: 1px solid var(--border); background: var(--card); color: var(--text-muted); font-size: 12px; font-weight: 600; cursor: pointer; }
+.filter-row button.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+.stat-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 14px; }
+.stat-box { background: var(--card); border-radius: 12px; padding: 12px; border: 1px solid var(--border); text-align: center; }
+.stat-box .num { font-size: 22px; font-weight: 700; color: var(--accent); }
+.stat-box .lbl { font-size: 12px; color: var(--text-muted); margin-top: 4px; }
 @media (max-width: 480px) {
   .variant-row { grid-template-columns: 1fr 60px 55px 55px 26px; gap: 4px; }
   .variant-row input, .variant-row select { font-size: 12px; padding: 6px 4px; }
@@ -648,10 +708,12 @@ let CLIENT = {
 };
 let SUCCESS_ORDER = null;
 let EDITING_ORDER = null;
-let ADMIN = { tab: 'orders', scheduleDate: '', weeklyDay: 0, copyBuffer: null, pollTimer: null };
+let ADMIN = { tab: 'orders', scheduleDate: '', weeklyDay: 0, copyBuffer: null, pollTimer: null, search: '', filterStatus: 'all' };
 let MOVE_ORDER = null;
 let CLIENT_POLL = null;
 let SUPPORT_POLL = null;
+let REVIEW_STAR = 0;
+let REVIEW_PHOTOS = [];
 
 function getClientId() {
   let cid = localStorage.getItem('clientId');
@@ -659,6 +721,34 @@ function getClientId() {
   return cid;
 }
 const CLIENT_ID = getClientId();
+
+function saveClientProfile() {
+  try {
+    localStorage.setItem('clientProfile', JSON.stringify({ name: CLIENT.name, phone: CLIENT.phone, address: CLIENT.address, city: CLIENT.city }));
+  } catch (e) {}
+}
+function loadClientProfile() {
+  try {
+    const p = JSON.parse(localStorage.getItem('clientProfile') || '{}');
+    if (p.name && !CLIENT.name) CLIENT.name = p.name;
+    if (p.phone && !CLIENT.phone) CLIENT.phone = p.phone;
+    if (p.address && !CLIENT.address) CLIENT.address = p.address;
+    if (p.city && !CLIENT.city) CLIENT.city = p.city;
+  } catch (e) {}
+}
+function saveDraft() {
+  if (SUCCESS_ORDER || EDITING_ORDER) return;
+  try { localStorage.setItem('clientDraft', JSON.stringify(CLIENT)); } catch (e) {}
+}
+function loadDraft() {
+  try {
+    const d = JSON.parse(localStorage.getItem('clientDraft') || 'null');
+    if (d && d.tasks && d.tasks.length) {
+      CLIENT = Object.assign(CLIENT, d);
+    }
+  } catch (e) {}
+}
+function clearDraft() { try { localStorage.removeItem('clientDraft'); } catch (e) {} }
 
 document.documentElement.setAttribute('data-theme', THEME);
 function updateThemeBtn() { const b = document.getElementById('themeBtn'); if (b) b.textContent = THEME === 'dark' ? '☀️' : '🌙'; }
@@ -683,7 +773,7 @@ async function loadData() {
   d.coefficients = d.coefficients || []; d.slot_statuses = d.slot_statuses || [];
   d.weekly_schedule = d.weekly_schedule || {}; d.cities = d.cities || [];
   d.orders = d.orders || []; d.services = d.services || []; d.schedule = d.schedule || {};
-  d.chats = d.chats || {};
+  d.chats = d.chats || {}; d.reviews = d.reviews || [];
   DATA = d;
 }
 async function saveData() { await fetch('/api/data', { method: 'POST', headers: {'Content-Type': 'application/json', 'X-Admin-Token': ADMIN_TOKEN}, body: JSON.stringify(DATA) }); }
@@ -752,7 +842,7 @@ function calcTotal() {
 }
 function findContiguousFree(slots, start, n) { if (start < 5 || start + n - 1 > 23) return false; for (let i = 0; i < n; i++) if (slots[start + i].type !== 'free') return false; return true; }
 function formatPhone(raw) { let digits = (raw || '').replace(/\D/g, ''); if (!digits) return ''; if (digits[0] === '8') digits = '7' + digits.slice(1); if (digits[0] !== '7') digits = '7' + digits; digits = digits.slice(0, 11); let res = '+7'; if (digits.length > 1) res += ' (' + digits.slice(1, 4); if (digits.length >= 5) res += ') ' + digits.slice(4, 7); if (digits.length >= 8) res += '-' + digits.slice(7, 9); if (digits.length >= 10) res += '-' + digits.slice(9, 11); return res; }
-function onPhoneInput(el) { const f = formatPhone(el.value); el.value = f; CLIENT.phone = f; }
+function onPhoneInput(el) { const f = formatPhone(el.value); el.value = f; CLIENT.phone = f; saveClientProfile(); }
 function compressImage(file, maxW, quality) { return new Promise((resolve, reject) => { const reader = new FileReader(); reader.onload = e => { const img = new Image(); img.onload = () => { let w = img.width, h = img.height; if (w > maxW) { h = h * (maxW / w); w = maxW; } const canvas = document.createElement('canvas'); canvas.width = w; canvas.height = h; const ctx = canvas.getContext('2d'); ctx.drawImage(img, 0, 0, w, h); resolve(canvas.toDataURL('image/jpeg', quality)); }; img.onerror = reject; img.src = e.target.result; }; reader.onerror = reject; reader.readAsDataURL(file); }); }
 async function handlePhotos(taskIdx, fileList) { const files = Array.from(fileList || []); const t = CLIENT.tasks[taskIdx]; for (const f of files) { if (t.photos.length >= 5) { alert('Максимум 5 фото'); break; } if (!f.type.startsWith('image/')) continue; try { t.photos.push(await compressImage(f, 1000, 0.7)); } catch (e) {} } renderClient(); }
 function removePhoto(taskIdx, idx) { CLIENT.tasks[taskIdx].photos.splice(idx, 1); renderClient(); }
@@ -769,10 +859,10 @@ function handleTaskQty(taskIdx, val) { CLIENT.tasks[taskIdx].qty = parseFloat(va
 function handleTaskUnknownVolume(taskIdx, checked) { const t = CLIENT.tasks[taskIdx]; t.unknownVolume = checked; t.manualHours = 1; CLIENT.startHour = null; CLIENT.selectedHours = []; renderClient(); }
 function handleTaskTaskDesc(taskIdx, val) { CLIENT.tasks[taskIdx].taskDesc = val; }
 function handleTaskManualHours(taskIdx, delta) { const t = CLIENT.tasks[taskIdx]; let nh = t.manualHours + delta; if (nh < 1) nh = 1; if (nh > 5) nh = 5; t.manualHours = nh; CLIENT.startHour = null; CLIENT.selectedHours = []; renderClient(); }
-function handleCityChange(val) { CLIENT.city = val; CLIENT.startHour = null; CLIENT.selectedHours = []; renderClient(); }
+function handleCityChange(val) { CLIENT.city = val; CLIENT.startHour = null; CLIENT.selectedHours = []; saveClientProfile(); renderClient(); }
 function handleDateChange(val) { CLIENT.date = val; CLIENT.startHour = null; CLIENT.selectedHours = []; renderClient(); }
-function handleNameChange(val) { CLIENT.name = val; }
-function handleAddressChange(val) { CLIENT.address = val; }
+function handleNameChange(val) { CLIENT.name = val; saveClientProfile(); }
+function handleAddressChange(val) { CLIENT.address = val; saveClientProfile(); }
 function pickStartHour(h) {
   const slots = getDaySlots(CLIENT.date); if (slots[h].type !== 'free') return;
   const needed = calcHours(); const travel = getTravelHours(CLIENT.city);
@@ -788,14 +878,14 @@ function renderSlotHtml(h, slots, selectedArr, day, options) {
     if (CLIENT.startHour !== null) { const travelStart = CLIENT.startHour + needed; const travelEnd = travelStart + travel; if (h >= travelStart && h < travelEnd) isTravelSelected = true; }
     if (st.type === 'busy' || st.type === 'past') cls += ' busy';
     if (st.type === 'closed') { cls += ' closed'; if (st.statusId) { const s = getSlotStatusById(st.statusId); if (s) { cls += ' slot-closed-' + s.color; sub = s.label; } } }
-    if (st.type === 'travel') { cls += ' travel'; sub = '🚗 Дорога #' + st.order.number; }
+    if (st.type === 'travel') { cls += ' travel'; sub = '🚗 #' + st.order.number + ' ' + (st.order.city || ''); }
     if (st.type === 'past') cls += ' past';
     if (isWorkSelected) cls += ' selected';
     if (isTravelSelected) { cls += ' travel-selected'; sub = '🚗 Дорога'; }
     onclick = 'pickStartHour(' + h + ')';
   } else {
     if (st.type === 'busy') { cls += ' busy booked'; const o = st.order; sub = '#' + o.number + ' ' + (o.city || ''); onclick = 'openMoveOrder(' + o.id + ')'; }
-    else if (st.type === 'travel') { cls += ' travel'; const o = st.order; sub = '🚗 #' + o.number; onclick = 'openMoveOrder(' + o.id + ')'; }
+    else if (st.type === 'travel') { cls += ' travel'; const o = st.order; sub = '🚗 #' + o.number + ' ' + (o.city || ''); onclick = 'openMoveOrder(' + o.id + ')'; }
     else if (st.type === 'closed') { cls += ' closed'; if (st.statusId) { const s = getSlotStatusById(st.statusId); if (s) { cls += ' slot-closed-' + s.color; sub = s.label; } } onclick = 'openSlotStatusMenu(' + h + ')'; }
     else if (st.type === 'past') { cls += ' past'; onclick = ''; }
     else onclick = 'toggleSlot(' + h + ')';
@@ -852,9 +942,29 @@ function renderTaskCard(t, idx, avail, travelH) {
   html += '</div>';
   return html;
 }
+function renderReviewsBlock() {
+  const revs = [...(DATA.reviews || [])].sort((a, b) => (b.created || '').localeCompare(a.created || '')).slice(0, 5);
+  if (!revs.length) return '';
+  const avg = (revs.reduce((s, r) => s + (r.rating || 0), 0) / revs.length).toFixed(1);
+  let html = '<div class="card" style="margin-top:14px;"><h3>⭐ Отзывы клиентов — ' + avg + '</h3>';
+  revs.forEach(r => {
+    html += '<div style="border-top:1px solid var(--border);padding:8px 0;">';
+    html += '<div>' + '★'.repeat(r.rating) + '☆'.repeat(5 - r.rating) + ' <b>' + escapeHtml(r.name || 'Клиент') + '</b></div>';
+    if (r.text) html += '<div style="font-size:14px;margin-top:4px;">' + escapeHtml(r.text) + '</div>';
+    if (r.photos && r.photos.length) {
+      html += '<div class="thumbs-grid" style="margin-top:6px;">';
+      r.photos.forEach(p => { html += '<div class="thumb"><img src="' + p + '" onclick="openLightbox(this.src)"></div>'; });
+      html += '</div>';
+    }
+    html += '</div>';
+  });
+  html += '</div>';
+  return html;
+}
 function renderClient() {
   if (!DATA) return;
   if (SUCCESS_ORDER) { renderSuccessScreen(); return; }
+  loadClientProfile();
   if (!CLIENT.city) CLIENT.city = DATA.cities[0]?.name || '';
   if (!CLIENT.date) CLIENT.date = tomorrowStr();
   const avail = getAvailableServices(CLIENT.city);
@@ -891,7 +1001,9 @@ function renderClient() {
   html += '<button class="btn" style="width:100%;margin-top:12px;" onclick="submitOrder()">' + (EDITING_ORDER ? 'Сохранить изменения' : 'Оформить заявку') + '</button>';
   if (EDITING_ORDER) html += '<button class="btn btn-outline" style="width:100%;margin-top:8px;" onclick="cancelEdit()">Отмена</button>';
   html += '</div>';
+  html += renderReviewsBlock();
   document.getElementById('clientView').innerHTML = html;
+  saveDraft();
 }
 function renderSuccessScreen() {
   const o = SUCCESS_ORDER; if (!o) return;
@@ -916,41 +1028,46 @@ function renderSuccessScreen() {
   html += '</div>';
   if (o.status === 'done' || o.status === 'rejected') {
     html += '<button class="btn btn-outline" style="width:100%;margin-top:12px;" onclick="newOrder()">Оформить ещё один заказ</button>';
+    html += '<button class="btn btn-green" style="width:100%;margin-top:8px;" onclick="repeatOrder()">🔁 Повторить прошлую заявку</button>';
   } else {
     html += '<div style="text-align:center;color:var(--text-muted);font-size:13px;margin-top:12px;">Заявка активна. Дождитесь выполнения или отмены администратором.</div>';
+  }
+  if (o.status === 'done') {
+    const already = (DATA.reviews || []).some(r => r.order_id === o.id);
+    if (!already) {
+      html += '<div class="chat-box" style="margin-top:12px;">';
+      html += '<h3 style="font-size:14px;margin-bottom:8px;">⭐ Оцените работу</h3>';
+      html += '<div style="font-size:30px;margin-bottom:8px;" id="revStars">';
+      for (let s = 1; s <= 5; s++) html += '<span onclick="setReviewStar(' + s + ')" style="cursor:pointer;color:#9CA3AF;" data-star="' + s + '">★</span>';
+      html += '</div>';
+      html += '<div class="field"><textarea id="revText" placeholder="Комментарий (необязательно)" style="min-height:60px;"></textarea></div>';
+      html += '<div class="field"><label>Фото (до 3, необязательно)</label><input type="file" id="revPhotoInput" accept="image/*" multiple onchange="handleRevPhotos(this.files)"><div class="thumbs-grid" id="revPhotos"></div></div>';
+      html += '<button class="btn btn-sm" onclick="submitReview(' + o.id + ')">Отправить отзыв</button>';
+      html += '</div>';
+    } else {
+      html += '<div class="info-box" style="margin-top:12px;">Спасибо за отзыв! ⭐</div>';
+    }
   }
   html += '</div>';
   document.getElementById('clientView').innerHTML = html;
   startClientPoll();
 }
+function setReviewStar(n) { REVIEW_STAR = n; document.querySelectorAll('#revStars span').forEach(el => { const s = parseInt(el.getAttribute('data-star')); el.style.color = s <= n ? '#F59E0B' : '#9CA3AF'; }); }
+async function handleRevPhotos(files) { for (const f of Array.from(files || [])) { if (REVIEW_PHOTOS.length >= 3) { alert('Максимум 3 фото'); break; } if (!f.type.startsWith('image/')) continue; try { REVIEW_PHOTOS.push(await compressImage(f, 1000, 0.7)); } catch (e) {} } const el = document.getElementById('revPhotos'); if (el) { el.innerHTML = ''; REVIEW_PHOTOS.forEach((p, i) => { el.innerHTML += '<div class="thumb"><img src="' + p + '"><button class="del" onclick="REVIEW_PHOTOS.splice(' + i + ',1);handleRevPhotos([])">×</button></div>'; }); } }
+async function submitReview(orderId) { if (REVIEW_STAR < 1) { alert('Поставьте оценку'); return; } const text = (document.getElementById('revText') || {}).value || ''; const res = await fetch('/api/review', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({order_id: orderId, rating: REVIEW_STAR, text: text, photos: REVIEW_PHOTOS}) }); const j = await res.json(); if (j.error) { alert(j.error); return; } showBanner('✅ Спасибо за отзыв!', '#10B981'); REVIEW_STAR = 0; REVIEW_PHOTOS = []; await loadData(); renderSuccessScreen(); }
 async function editOrder() {
   if (!SUCCESS_ORDER) return;
   const o = SUCCESS_ORDER;
   EDITING_ORDER = o;
   CLIENT.city = o.city; CLIENT.date = o.date; CLIENT.startHour = o.start_hour; CLIENT.selectedHours = [];
   CLIENT.name = o.name; CLIENT.phone = o.phone; CLIENT.address = o.address;
-  CLIENT.tasks = (o.tasks || []).map(t => ({
-    serviceId: t.service_id, variantId: t.variant_id,
-    area: t.params?.area || 0, thickness: t.params?.thickness || 0,
-    qty: t.params?.qty || 1, unknownVolume: t.unknown_volume || false,
-    manualHours: t.hours || 1, taskDesc: t.task_desc || '', photos: t.photos || []
-  }));
+  CLIENT.tasks = (o.tasks || []).map(t => ({ serviceId: t.service_id, variantId: t.variant_id, area: t.params?.area || 0, thickness: t.params?.thickness || 0, qty: t.params?.qty || 1, unknownVolume: t.unknown_volume || false, manualHours: t.hours || 1, taskDesc: t.task_desc || '', photos: t.photos || [] }));
   if (!CLIENT.tasks.length) CLIENT.tasks = [{ serviceId: '', variantId: '', area: 0, thickness: 0, qty: 1, unknownVolume: false, manualHours: 1, taskDesc: '', photos: [] }];
   SUCCESS_ORDER = null;
   renderClient();
 }
 function cancelEdit() { EDITING_ORDER = null; SUCCESS_ORDER = null; renderClient(); }
-async function cancelOrder() {
-  if (!SUCCESS_ORDER) return;
-  if (!confirm('Отменить заявку?')) return;
-  const res = await fetch('/api/order/' + SUCCESS_ORDER.id + '/cancel', { method: 'POST' });
-  const j = await res.json();
-  if (j.error) { alert(j.error); return; }
-  showBanner('Заявка отменена', '#EF4444');
-  localStorage.removeItem('activeOrderId');
-  SUCCESS_ORDER = null;
-  renderClient();
-}
+async function cancelOrder() { if (!SUCCESS_ORDER) return; if (!confirm('Отменить заявку?')) return; const res = await fetch('/api/order/' + SUCCESS_ORDER.id + '/cancel', { method: 'POST' }); const j = await res.json(); if (j.error) { alert(j.error); return; } showBanner('Заявка отменена', '#EF4444'); localStorage.removeItem('activeOrderId'); SUCCESS_ORDER = null; renderClient(); }
 async function refreshClientStatus(silent) {
   if (!SUCCESS_ORDER) return;
   try {
@@ -974,9 +1091,18 @@ async function refreshClientStatus(silent) {
 function startClientPoll() { if (CLIENT_POLL) clearInterval(CLIENT_POLL); CLIENT_POLL = setInterval(() => { if (SUCCESS_ORDER && !IS_ADMIN) refreshClientStatus(false); }, 15000); }
 function newOrder() {
   SUCCESS_ORDER = null; EDITING_ORDER = null; CLIENT.startHour = null; CLIENT.selectedHours = [];
-  CLIENT.name = ''; CLIENT.phone = ''; CLIENT.address = '';
   CLIENT.tasks = [{ serviceId: '', variantId: '', area: 0, thickness: 0, qty: 1, unknownVolume: false, manualHours: 1, taskDesc: '', photos: [] }];
   if (CLIENT_POLL) { clearInterval(CLIENT_POLL); CLIENT_POLL = null; }
+  renderClient();
+}
+function repeatOrder() {
+  if (!SUCCESS_ORDER) return;
+  const o = SUCCESS_ORDER;
+  CLIENT.city = o.city; CLIENT.date = tomorrowStr(); CLIENT.startHour = null; CLIENT.selectedHours = [];
+  CLIENT.name = o.name; CLIENT.phone = o.phone; CLIENT.address = o.address;
+  CLIENT.tasks = (o.tasks || []).map(t => ({ serviceId: t.service_id, variantId: t.variant_id, area: t.params?.area || 0, thickness: t.params?.thickness || 0, qty: t.params?.qty || 1, unknownVolume: t.unknown_volume || false, manualHours: t.hours || 1, taskDesc: t.task_desc || '', photos: [] }));
+  if (!CLIENT.tasks.length) CLIENT.tasks = [{ serviceId: '', variantId: '', area: 0, thickness: 0, qty: 1, unknownVolume: false, manualHours: 1, taskDesc: '', photos: [] }];
+  SUCCESS_ORDER = null;
   renderClient();
 }
 async function submitOrder() {
@@ -1025,6 +1151,7 @@ async function submitOrder() {
   try {
     const resp = await submitOrderApi(order);
     if (resp.error) { alert('Ошибка: ' + resp.error); await loadData(); renderClient(); return; }
+    clearDraft();
     if (EDITING_ORDER) {
       showBanner('✅ Заявка изменена', '#10B981');
       const editId = EDITING_ORDER.id;
@@ -1050,8 +1177,8 @@ function renderAdmin() {
   if (!ADMIN.scheduleDate) ADMIN.scheduleDate = tomorrowStr();
   let html = '<h2 style="margin-bottom:14px;font-size:18px;">Админ-панель</h2>';
   html += '<div class="admin-tabs">';
-  ['orders', 'schedule', 'services', 'chat', 'settings'].forEach(t => {
-    const labels = {orders: 'Заявки', schedule: 'Расписание', services: 'Услуги', chat: 'Чат', settings: 'Настройки'};
+  ['orders', 'schedule', 'services', 'chat', 'reviews', 'settings'].forEach(t => {
+    const labels = {orders: 'Заявки', schedule: 'Расписание', services: 'Услуги', chat: 'Чат', reviews: 'Отзывы', settings: 'Настройки'};
     html += '<button class="' + (ADMIN.tab === t ? 'active' : '') + '" onclick="switchAdminTab(\'' + t + '\')">' + labels[t] + '</button>';
   });
   html += '<button onclick="manualRefresh()" style="margin-left:auto;">🔄</button></div>';
@@ -1059,6 +1186,7 @@ function renderAdmin() {
   else if (ADMIN.tab === 'schedule') html += renderAdminSchedule();
   else if (ADMIN.tab === 'services') html += renderAdminServices();
   else if (ADMIN.tab === 'chat') html += renderAdminChatsTab();
+  else if (ADMIN.tab === 'reviews') html += renderAdminReviews();
   else if (ADMIN.tab === 'settings') html += renderAdminSettings();
   document.getElementById('adminView').innerHTML = html;
   if (ADMIN.tab === 'chat') renderAdminChatsMsgs();
@@ -1099,8 +1227,23 @@ function statusBadge(status) {
 }
 function renderAdminOrders() {
   let html = '';
-  const orders = [...DATA.orders].sort((a, b) => b.id - a.id);
-  if (!orders.length) return '<div class="card">Заявок пока нет</div>';
+  const now = new Date();
+  const monthOrders = (DATA.orders || []).filter(o => { if (!o.created) return false; const d = new Date(o.created); return d.getMonth() === now.getMonth() && d.getFullYear() === now.getFullYear(); });
+  const monthSum = monthOrders.reduce((s, o) => s + (parseFloat(o.total) || 0), 0);
+  html += '<div class="stat-grid"><div class="stat-box"><div class="num">' + monthOrders.length + '</div><div class="lbl">Заявок за месяц</div></div><div class="stat-box"><div class="num">' + Math.round(monthSum) + ' ₽</div><div class="lbl">Сумма за месяц</div></div></div>';
+  html += '<div class="search-bar"><input type="text" placeholder="🔍 Поиск: имя, телефон, село, номер..." value="' + escapeHtml(ADMIN.search) + '" oninput="ADMIN.search=this.value;renderAdmin()"></div>';
+  html += '<div class="filter-row">';
+  [['all', 'Все'], ['confirmed', 'Подтверждённые'], ['pending', 'На проверке'], ['done', 'Выполненные'], ['rejected', 'Отменённые']].forEach(([val, lbl]) => {
+    html += '<button class="' + (ADMIN.filterStatus === val ? 'active' : '') + '" onclick="ADMIN.filterStatus=\'' + val + '\';renderAdmin()">' + lbl + '</button>';
+  });
+  html += '</div>';
+  let orders = [...DATA.orders].sort((a, b) => b.id - a.id);
+  if (ADMIN.filterStatus !== 'all') orders = orders.filter(o => (o.status || 'confirmed') === ADMIN.filterStatus);
+  if (ADMIN.search) {
+    const q = ADMIN.search.toLowerCase();
+    orders = orders.filter(o => ((o.name || '') + ' ' + (o.phone || '') + ' ' + (o.city || '') + ' ' + (o.number || '') + ' ' + (o.address || '')).toLowerCase().includes(q));
+  }
+  if (!orders.length) return html + '<div class="card">Заявок не найдено</div>';
   orders.forEach(o => {
     const st = o.status || 'confirmed';
     const unread = o.read_by_admin === false;
@@ -1137,13 +1280,34 @@ function renderAdminOrders() {
   });
   return html;
 }
+function renderAdminReviews() {
+  const revs = [...(DATA.reviews || [])].sort((a, b) => (b.created || '').localeCompare(a.created || ''));
+  let html = '<div class="card"><h4>Отзывы</h4>';
+  if (!revs.length) return html + '<div class="order-line">Отзывов пока нет</div></div>';
+  revs.forEach(r => {
+    html += '<div class="order-card" style="margin-top:10px;">';
+    html += '<div class="order-head"><div class="order-num">' + '★'.repeat(r.rating) + '☆'.repeat(5 - r.rating) + '</div>';
+    html += '<div class="order-date">' + (r.name || '') + ' | ' + (r.city || '') + ' | заявка #' + (r.order_number || '') + '</div></div>';
+    if (r.text) html += '<div class="order-line">' + escapeHtml(r.text) + '</div>';
+    if (r.photos && r.photos.length) {
+      html += '<div class="admin-photos">';
+      r.photos.forEach(p => { html += '<div class="thumb"><img src="' + p + '" onclick="openLightbox(this.src)"></div>'; });
+      html += '</div>';
+    }
+    html += '<div class="order-actions"><button class="btn btn-red btn-sm" onclick="deleteReview(' + r.id + ')">Удалить</button></div>';
+    html += '</div>';
+  });
+  html += '</div>';
+  return html;
+}
+async function deleteReview(id) { if (!confirm('Удалить отзыв?')) return; await fetch('/api/review/' + id, {method: 'DELETE', headers: {'X-Admin-Token': ADMIN_TOKEN}}); await loadData(); renderAdmin(); }
 async function markRead(id) { await fetch('/api/order/' + id + '/read', { method: 'POST', headers: {'X-Admin-Token': ADMIN_TOKEN} }); await loadData(); renderAdmin(); }
 async function confirmOrder(id) { const o = DATA.orders.find(x => x.id === id); if (!o) return; o.status = 'confirmed'; await saveData(); renderAdmin(); }
 async function markDone(id) { const o = DATA.orders.find(x => x.id === id); if (!o) return; o.status = 'done'; o.active = false; o.updated_at = new Date().toISOString(); await saveData(); renderAdmin(); }
 async function rejectOrder(id) { if (!confirm('Удалить заявку?')) return; DATA.orders = DATA.orders.filter(o => o.id !== id); await saveData(); renderAdmin(); }
 function renderAdminSchedule() {
   let html = '<div class="card"><label>Дата</label><input type="date" value="' + ADMIN.scheduleDate + '" onchange="ADMIN.scheduleDate=this.value;renderAdmin()"></div>';
-  html += '<div class="card" style="background:var(--yellow);color:var(--yellow-text);font-size:13px;">ℹ️ 🚗 Жёлтые плитки — время на дорогу.</div>';
+  html += '<div class="card" style="background:var(--yellow);color:var(--yellow-text);font-size:13px;">ℹ️ 🚗 Жёлтые плитки — время на дорогу. На плитках указано село.</div>';
   const day = dayOfWeek(ADMIN.scheduleDate); const slots = getDaySlots(ADMIN.scheduleDate);
   html += '<div class="card"><div class="city-head"><h4>Расписание на ' + fmtDate(ADMIN.scheduleDate) + '</h4>';
   html += '<button class="btn btn-sm" onclick="openAll()">Открыть</button><button class="btn btn-red btn-sm" onclick="closeAll()">Закрыть</button></div><div class="slots-grid">';
@@ -1184,8 +1348,6 @@ function renderMoveModal() {
 }
 function findContiguousFreeExcluding(slots, start, n, excludeOrderId) { if (start < 5 || start + n - 1 > 23) return false; for (let i = 0; i < n; i++) { const st = slots[start + i]; if ((st.type === 'busy' || st.type === 'travel') && st.order.id === excludeOrderId) continue; if (st.type !== 'free') return false; } return true; }
 async function saveMove() { if (!MOVE_ORDER || MOVE_ORDER.startHour === null) return; const o = DATA.orders.find(x => x.id === MOVE_ORDER.orderId); if (!o) return; o.date = MOVE_ORDER.date; o.city = MOVE_ORDER.city; o.start_hour = MOVE_ORDER.startHour; o.end_hour = MOVE_ORDER.startHour + o.hours; o.travel_hours = getTravelHours(MOVE_ORDER.city); o.travel_end = Math.min(o.end_hour + o.travel_hours, 23); o.updated_at = new Date().toISOString(); await saveData(); MOVE_ORDER = null; closeModal(); renderAdmin(); }
-
-// ===== Общий чат (админ) =====
 function renderAdminChatsTab() {
   let html = '<div class="card"><h4>Чаты с клиентами</h4>';
   const chats = DATA.chats || {};
@@ -1253,14 +1415,35 @@ function renderAdminSettings() {
     html += '<div class="city-chip"><span class="city-name">' + escapeHtml(c.name) + '</span>';
     html += '<input type="number" class="fee-input" value="' + c.fee + '" onchange="DATA.cities[' + i + '].fee=parseFloat(this.value)||0;saveData()"><span class="fee-suffix">₽</span>';
     html += '<input type="number" class="fee-input" value="' + (c.travel_hours || 1) + '" min="1" onchange="DATA.cities[' + i + '].travel_hours=Math.max(1,parseInt(this.value)||1);saveData()"><span class="fee-suffix">ч.🚗</span>';
+    html += '<button class="svc-btn" onclick="openCityServicesModal(' + i + ')">🛠</button>';
     html += '<button onclick="DATA.cities.splice(' + i + ',1);saveData();renderAdmin()">×</button></div>';
   });
   html += '</div>';
   return html;
 }
+function openCityServicesModal(ci) {
+  const city = DATA.cities[ci]; if (!city) return;
+  const selected = new Set(city.service_ids || []);
+  let html = '<div class="modal-bg" onclick="closeModal(event)"><div class="modal" onclick="event.stopPropagation()"><h3>Услуги для «' + escapeHtml(city.name) + '»</h3>';
+  html += '<div style="font-size:12px;color:var(--text-muted);margin-bottom:8px;">Если ничего не выбрано — доступны все услуги.</div>';
+  html += '<div style="display:flex;flex-direction:column;gap:6px;margin-bottom:12px;">';
+  DATA.services.forEach(s => {
+    const checked = selected.has(s.id);
+    html += '<label class="toggle-label" style="margin-bottom:0;"><input type="checkbox"' + (checked ? ' checked' : '') + ' onchange="toggleCityService(' + ci + ', \'' + s.id + '\', this.checked)"><span>' + escapeHtml(s.name) + '</span></label>';
+  });
+  html += '</div><button class="btn" style="width:100%;" onclick="closeModal()">Готово</button></div></div>';
+  document.getElementById('modalRoot').innerHTML = html;
+}
+async function toggleCityService(ci, serviceId, checked) {
+  const city = DATA.cities[ci]; if (!city) return;
+  if (!city.service_ids) city.service_ids = [];
+  const idx = city.service_ids.indexOf(serviceId);
+  if (checked && idx < 0) city.service_ids.push(serviceId);
+  if (!checked && idx >= 0) city.service_ids.splice(idx, 1);
+  await saveData(); openCityServicesModal(ci);
+}
 async function addCity() { const nameEl = document.getElementById('newCityName'); const feeEl = document.getElementById('newCityFee'); if (!nameEl || !feeEl) return; const name = nameEl.value.trim(); const fee = parseFloat(feeEl.value) || 0; if (!name || DATA.cities.some(c => c.name === name)) return; DATA.cities.push({name: name, fee: fee, travel_hours: 1, service_ids: []}); await saveData(); renderAdmin(); }
 
-// ===== Общий чат (клиент) =====
 function openClientSupport() {
   let html = '<div class="modal-bg" onclick="closeModal(event)"><div class="modal" onclick="event.stopPropagation()">';
   html += '<h3>💬 Поддержка</h3>';
@@ -1316,6 +1499,8 @@ async function init() {
     document.getElementById('adminView').classList.add('hidden');
     document.getElementById('clientView').classList.remove('hidden');
     document.getElementById('supportFab').classList.remove('hidden');
+    loadClientProfile();
+    loadDraft();
     const savedId = localStorage.getItem('activeOrderId');
     if (savedId) {
       try {
