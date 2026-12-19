@@ -398,6 +398,21 @@ def manifest_admin():
     })
 
 
+@app.route('/sw.js')
+def sw():
+    js = (
+        "self.addEventListener('install', e => self.skipWaiting());\n"
+        "self.addEventListener('activate', e => self.clients.claim());\n"
+        "self.addEventListener('fetch', e => {\n"
+        "  if (e.request.method !== 'GET') return;\n"
+        "  e.respondWith(\n"
+        "    fetch(e.request).catch(() => caches.match(e.request))\n"
+        "  );\n"
+        "});\n"
+    )
+    return js, 200, {'Content-Type': 'application/javascript'}
+
+
 @app.route('/icon-192.png')
 @app.route('/icon-512.png')
 def icon():
@@ -1937,6 +1952,9 @@ async function init() {
         renderClient();
       } catch (e) {}
     }, 15000);
+  }
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('/sw.js').catch(() => {});
   }
 }
 init();
