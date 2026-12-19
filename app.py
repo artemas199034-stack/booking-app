@@ -5,9 +5,14 @@ import urllib.request
 import urllib.error
 from flask import Flask, request, jsonify
 
+try:
+    import psycopg2
+except ImportError:
+    psycopg2 = None
+
 app = Flask(__name__)
 
-# Путь к файлу данных
+# Резервный путь к файлу (если DATABASE_URL не задан)
 if os.path.exists('/var/data'):
     DATA_FILE = '/var/data/app_data.json'
 elif os.path.exists('/content/drive/MyDrive'):
@@ -15,8 +20,9 @@ elif os.path.exists('/content/drive/MyDrive'):
 else:
     DATA_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'app_data.json')
 
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 MAX_API_URL = os.environ.get("MAX_API_URL", "https://platform-api2.max.ru/messages")
-MAX_AUTH_PREFIX = os.environ.get("MAX_AUTH_PREFIX", "")  # "" или "Bearer "
+MAX_AUTH_PREFIX = os.environ.get("MAX_AUTH_PREFIX", "")
 ADMIN_SECRET = os.environ.get("ADMIN_SECRET", "admin-9821")
 ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", ADMIN_SECRET)
 
@@ -95,7 +101,6 @@ def get_default_data():
 
 
 def migrate_data(data):
-    """Добавляет только недостающие поля. Ничего не сбрасывает."""
     changed = False
     if data.get("cities") and isinstance(data["cities"][0], str):
         data["cities"] = [{"name": c, "fee": 0, "travel_hours": 1, "service_ids": []} for c in data["cities"]]
@@ -166,7 +171,59 @@ def migrate_data(data):
     return changed, data
 
 
+def get_db_conn():
+    if not DATABASE_URL or psycopg2 is None:
+        return None
+    try:
+        return psycopg2.connect(DATABASE_URL, sslmode='require')
+    except Exception as e:
+        print(f"[DB connect error] {e}")
+        return None
+
+
+def ensure_db_schema():
+    conn = get_db_conn()
+    if not conn:
+        print("[DB] DATABASE_URL не задан или psycopg2 не установлен — используется файл")
+        return
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS app_state (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    data JSONB NOT NULL,
+                    updated_at TIMESTAMP DEFAULT NOW()
+                )
+            """)
+            conn.commit()
+        print("[DB] Схема готова")
+    except Exception as e:
+        print(f"[DB schema error] {e}")
+    finally:
+        conn.close()
+
+
 def load_data():
+    conn = get_db_conn()
+    if conn:
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT data FROM app_state WHERE id = 1")
+                row = cur.fetchone()
+                if row:
+                    data = row[0]
+                    changed, data = migrate_data(data)
+                    if changed:
+                        save_data(data)
+                    return data
+                else:
+                    data = get_default_data()
+                    save_data(data)
+                    return data
+        except Exception as e:
+            print(f"[load_data DB error] {e}")
+        finally:
+            conn.close()
     if os.path.exists(DATA_FILE):
         try:
             with open(DATA_FILE, 'r', encoding='utf-8') as f:
@@ -176,13 +233,29 @@ def load_data():
                 save_data(data)
             return data
         except Exception as e:
-            print(f"[load_data error] {e}")
+            print(f"[load_data file error] {e}")
     data = get_default_data()
     save_data(data)
     return data
 
 
 def save_data(data):
+    conn = get_db_conn()
+    if conn:
+        try:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    INSERT INTO app_state (id, data, updated_at)
+                    VALUES (1, %s, NOW())
+                    ON CONFLICT (id) DO UPDATE
+                    SET data = EXCLUDED.data, updated_at = NOW()
+                """, (json.dumps(data, ensure_ascii=False),))
+            conn.commit()
+        except Exception as e:
+            print(f"[save_data DB error] {e}")
+        finally:
+            conn.close()
+        return
     try:
         d = os.path.dirname(DATA_FILE)
         if d and not os.path.exists(d):
@@ -190,7 +263,7 @@ def save_data(data):
         with open(DATA_FILE, 'w', encoding='utf-8') as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
     except Exception as e:
-        print(f"[save_data error] {e}")
+        print(f"[save_data file error] {e}")
 
 
 def send_max_notification(text):
@@ -252,7 +325,8 @@ def format_order_message(order):
 
 
 def render_page(is_admin):
-    return HTML_PAGE.replace("__IS_ADMIN__", "true" if is_admin else "false")
+    token = ADMIN_TOKEN if is_admin else ""
+    return HTML_PAGE.replace("__IS_ADMIN__", "true" if is_admin else "false").replace("__ADMIN_TOKEN__", token)
 
 
 def is_admin_request():
@@ -833,7 +907,7 @@ select:focus, input:focus, textarea:focus { border-color: var(--accent); }
 
 <script>
 const IS_ADMIN = __IS_ADMIN__;
-const ADMIN_TOKEN = localStorage.getItem('adminToken') || '';
+const ADMIN_TOKEN = "__ADMIN_TOKEN__";
 
 let DATA = null;
 let THEME = localStorage.getItem('theme') || 'light';
@@ -2483,6 +2557,9 @@ init();
 </body>
 </html>
 """
+
+# Инициализируем таблицу в БД при старте (в том числе под gunicorn)
+ensure_db_schema()
 
 if __name__ == '__main__':
     port = int(os.environ.get('PORT', 5000))
