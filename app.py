@@ -2,11 +2,12 @@ import os
 import json
 import threading
 import urllib.request
+import urllib.error
 from flask import Flask, request, jsonify
 
 app = Flask(__name__)
 
-# Путь к файлу данных (на Render можно подключить платный диск в /var/data, иначе рядом со скриптом)
+# Путь к файлу данных
 if os.path.exists('/var/data'):
     DATA_FILE = '/var/data/app_data.json'
 elif os.path.exists('/content/drive/MyDrive'):
@@ -14,7 +15,8 @@ elif os.path.exists('/content/drive/MyDrive'):
 else:
     DATA_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'app_data.json')
 
-MAX_API_URL = "https://platform-api2.max.ru/messages"
+MAX_API_URL = os.environ.get("MAX_API_URL", "https://platform-api2.max.ru/messages")
+MAX_AUTH_PREFIX = os.environ.get("MAX_AUTH_PREFIX", "")  # "" или "Bearer "
 ADMIN_SECRET = os.environ.get("ADMIN_SECRET", "admin-9821")
 ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", ADMIN_SECRET)
 
@@ -22,8 +24,8 @@ ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", ADMIN_SECRET)
 def get_default_data():
     return {
         "cities": [
-            {"name": "Варна", "fee": 0, "service_ids": []},
-            {"name": "Покровка", "fee": 300, "service_ids": []}
+            {"name": "Варна", "fee": 0, "travel_hours": 1, "service_ids": []},
+            {"name": "Покровка", "fee": 300, "travel_hours": 1, "service_ids": []}
         ],
         "min_order": 1000,
         "coefficient": 1.5,
@@ -93,10 +95,10 @@ def get_default_data():
 
 
 def migrate_data(data):
-    """Добавляет только недостающие поля. Ничего не сбрасывает и не перезаписывает."""
+    """Добавляет только недостающие поля. Ничего не сбрасывает."""
     changed = False
     if data.get("cities") and isinstance(data["cities"][0], str):
-        data["cities"] = [{"name": c, "fee": 0, "service_ids": []} for c in data["cities"]]
+        data["cities"] = [{"name": c, "fee": 0, "travel_hours": 1, "service_ids": []} for c in data["cities"]]
         changed = True
     for c in data.get("cities", []):
         if isinstance(c, dict):
@@ -105,6 +107,9 @@ def migrate_data(data):
                 changed = True
             if "fee" not in c:
                 c["fee"] = 0
+                changed = True
+            if "travel_hours" not in c:
+                c["travel_hours"] = 1
                 changed = True
     if "coefficients" not in data:
         data["coefficients"] = get_default_data()["coefficients"]
@@ -147,9 +152,16 @@ def migrate_data(data):
         if "status" not in o: o["status"] = "confirmed"; changed = True
         if "task_desc" not in o: o["task_desc"] = ""; changed = True
         if "unknown_volume" not in o: o["unknown_volume"] = False; changed = True
-        if "travel_hour" not in o:
+        if "travel_hours" not in o:
             eh = o.get("end_hour", 8)
+            o["travel_hours"] = 1
             o["travel_hour"] = eh if eh < 23 else None
+            o["travel_end"] = min(eh + 1, 23) if eh < 23 else None
+            changed = True
+        if "travel_end" not in o:
+            eh = o.get("end_hour", 8)
+            th = o.get("travel_hours", 1)
+            o["travel_end"] = min(eh + th, 23) if eh < 23 else None
             changed = True
     return changed, data
 
@@ -163,8 +175,8 @@ def load_data():
             if changed:
                 save_data(data)
             return data
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[load_data error] {e}")
     data = get_default_data()
     save_data(data)
     return data
@@ -187,6 +199,7 @@ def send_max_notification(text):
         token = (data.get("maxToken") or "").strip()
         chat_id = (data.get("maxChatId") or "").strip()
         if not token or not chat_id:
+            print("[MAX] token или chat_id не заданы — уведомление пропущено")
             return False
         url = f"{MAX_API_URL}?chat_id={chat_id}"
         payload = json.dumps({"text": text}).encode('utf-8')
@@ -195,13 +208,18 @@ def send_max_notification(text):
             data=payload,
             headers={
                 "Content-Type": "application/json",
-                "Authorization": token
+                "Authorization": f"{MAX_AUTH_PREFIX}{token}"
             },
             method="POST"
         )
-        with urllib.request.urlopen(req, timeout=8) as resp:
-            resp.read()
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            body = resp.read().decode('utf-8', errors='replace')
+            print(f"[MAX] OK: {body[:300]}")
         return True
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode('utf-8', errors='replace') if hasattr(e, 'read') else ''
+        print(f"[MAX HTTP error] {e.code} {e.reason} — {err_body[:500]}")
+        return False
     except Exception as e:
         print(f"[MAX notify error] {e}")
         return False
@@ -222,7 +240,9 @@ def format_order_message(order):
     if order.get('task_desc'):
         lines.append(f"✏️ Задача: {order.get('task_desc')}")
     lines.append(f"📅 Дата: {order.get('date')}")
+    travel = order.get('travel_hours', 1)
     lines.append(f"⏰ Время: {order.get('start_hour')}:00 – {order.get('end_hour')}:00 ({order.get('hours')} ч.)")
+    lines.append(f"🚗 Дорога: +{travel} ч. (до {order.get('travel_end', order.get('end_hour', 0) + travel)}:00)")
     if order.get('address'):
         lines.append(f"🏠 Адрес: {order.get('address')}")
     lines.append(f"👤 Клиент: {order.get('name')}")
@@ -280,7 +300,6 @@ def icon():
 def api_get_data():
     data = load_data()
     if not is_admin_request():
-        # клиенту не отдаём заявки и токены
         safe = {k: v for k, v in data.items() if k not in ("orders", "maxToken", "maxChatId")}
         return jsonify(safe)
     return jsonify(data)
@@ -304,7 +323,6 @@ def api_post_data():
 
 @app.route('/api/order', methods=['POST'])
 def api_create_order():
-    """Клиентский эндпоинт: только создание заявки, без доступа к чужим данным."""
     body = request.get_json() or {}
     data = load_data()
     city_name = body.get("city")
@@ -323,6 +341,7 @@ def api_create_order():
     orders.append(order)
     data["orders"] = orders
     save_data(data)
+    print(f"[ORDER] Создана заявка #{new_id}: {order.get('city')} / {order.get('service_name')}")
     notify_async(format_order_message(order))
     return jsonify({"status": "ok", "id": new_id, "number": new_id})
 
@@ -345,13 +364,18 @@ def api_test_max():
             data=payload,
             headers={
                 "Content-Type": "application/json",
-                "Authorization": token
+                "Authorization": f"{MAX_AUTH_PREFIX}{token}"
             },
             method="POST"
         )
-        with urllib.request.urlopen(req, timeout=8) as resp:
-            resp.read()
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            resp_body = resp.read().decode('utf-8', errors='replace')
+            print(f"[MAX test] OK: {resp_body[:300]}")
         return jsonify({"ok": True})
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode('utf-8', errors='replace') if hasattr(e, 'read') else ''
+        print(f"[MAX test HTTP error] {e.code} {e.reason} — {err_body[:500]}")
+        return jsonify({"ok": False, "error": f"HTTP {e.code}: {err_body[:200]}"}), 200
     except Exception as e:
         print(f"[MAX test error] {e}")
         return jsonify({"ok": False, "error": str(e)}), 200
@@ -660,7 +684,7 @@ select:focus, input:focus, textarea:focus { border-color: var(--accent); }
   border: 1px solid var(--border); font-size: 14px; flex-wrap: wrap;
 }
 .city-chip .city-name { flex: 1; min-width: 80px; }
-.city-chip input.fee-input { width: 90px; padding: 6px 8px; font-size: 13px; border-radius: 8px; }
+.city-chip input.fee-input { width: 70px; padding: 6px 8px; font-size: 13px; border-radius: 8px; }
 .city-chip .fee-suffix { font-size: 12px; color: var(--text-muted); }
 .city-chip button {
   background: var(--danger); color: #fff; border: none;
@@ -824,7 +848,7 @@ let SUCCESS_ORDER = null;
 let ADMIN = {
   tab: 'orders', scheduleDate: '', serviceNewName: '',
   weeklyDay: 0, maxToken: '', maxChatId: '',
-  copyBuffer: null
+  copyBuffer: null, pollTimer: null, lastOrderCount: -1
 };
 let MOVE_ORDER = null;
 
@@ -906,9 +930,13 @@ function getVariant(sid, vid) {
   return s ? s.variants.find(v => v.id === vid) : null;
 }
 function getCityObj(name) {
-  return DATA.cities.find(c => c.name === name) || {name: name, fee: 0, service_ids: []};
+  return DATA.cities.find(c => c.name === name) || {name: name, fee: 0, travel_hours: 1, service_ids: []};
 }
 function getCityFee(name) { return getCityObj(name).fee || 0; }
+function getTravelHours(cityName) {
+  const c = DATA.cities.find(x => x.name === cityName);
+  return (c && c.travel_hours) ? parseInt(c.travel_hours) || 1 : 1;
+}
 function getAvailableServices(cityName) {
   const city = getCityObj(cityName);
   const ids = city.service_ids || [];
@@ -989,10 +1017,10 @@ function getDaySlots(date) {
       for (let h = o.start_hour; h < o.end_hour; h++) {
         result[h] = {type: 'busy', order: o};
       }
-      const travelH = o.end_hour;
-      if (travelH < 23 && travelH >= 5 && travelH <= 23) {
-        if (result[travelH].type === 'free' || result[travelH].type === 'closed') {
-          result[travelH] = {type: 'travel', order: o};
+      const travel = o.travel_hours || 1;
+      for (let th = o.end_hour; th < o.end_hour + travel; th++) {
+        if (th >= 5 && th <= 23 && (result[th].type === 'free' || result[th].type === 'closed')) {
+          result[th] = {type: 'travel', order: o};
         }
       }
     }
@@ -1211,8 +1239,9 @@ function pickStartHour(h) {
   const slots = getDaySlots(CLIENT.date);
   if (slots[h].type !== 'free') return;
   const needed = calcHours();
-  if (!findContiguousFree(slots, h, needed)) {
-    alert(`Недоступно ${needed} ч. подряд (нужно ${needed} ч.), выберите другой стартовый час`);
+  const travel = getTravelHours(CLIENT.city);
+  if (!findContiguousFree(slots, h, needed + travel)) {
+    alert(`Недоступно ${needed} ч. работы + ${travel} ч. дороги подряд (итого ${needed + travel} ч.), выберите другой стартовый час`);
     return;
   }
   CLIENT.startHour = h;
@@ -1230,7 +1259,7 @@ function renderSlotHtml(h, slots, selectedArr, day, options) {
   let badge = '';
   let onclick = '';
   if (options.mode === 'client') {
-    if (st.type === 'busy' || st.type === 'past' || st.type === 'travel') cls += ' busy';
+    if (st.type === 'busy' || st.type === 'past') cls += ' busy';
     if (st.type === 'closed') {
       cls += ' closed';
       if (st.statusId) {
@@ -1238,8 +1267,11 @@ function renderSlotHtml(h, slots, selectedArr, day, options) {
         if (s) { cls += ' slot-closed-' + s.color; sub = s.label; }
       }
     }
+    if (st.type === 'travel') {
+      cls += ' travel';
+      sub = '🚗 Дорога #' + st.order.number;
+    }
     if (st.type === 'past') cls += ' past';
-    if (st.type === 'travel') { cls += ' busy'; sub = 'Занято'; }
     if (selected) cls += ' selected';
     onclick = `pickStartHour(${h})`;
   } else {
@@ -1251,7 +1283,7 @@ function renderSlotHtml(h, slots, selectedArr, day, options) {
     } else if (st.type === 'travel') {
       cls += ' travel';
       const o = st.order;
-      sub = 'Дорога #' + o.number;
+      sub = '🚗 #' + o.number;
       onclick = `openMoveOrder(${o.id})`;
     } else if (st.type === 'closed') {
       cls += ' closed';
@@ -1290,6 +1322,7 @@ function renderClient() {
   const v = getVariant(CLIENT.serviceId, CLIENT.variantId);
   const service = getService(CLIENT.serviceId);
   const day = CLIENT.date ? dayOfWeek(CLIENT.date) : 0;
+  const travelH = getTravelHours(CLIENT.city);
 
   let html = '<h2 style="margin-bottom:14px;font-size:18px;">Оформление заказа</h2>';
 
@@ -1387,9 +1420,9 @@ function renderClient() {
 
     const h = calcHours();
     let hoursLabel;
-    if (isVolUnit && !CLIENT.unknownVolume) hoursLabel = `Расчётное время работы: ${h} ч. (+1 ч. на дорогу)`;
-    else if (isVolUnit && CLIENT.unknownVolume) hoursLabel = `Забронировано: ${h} ч. (+1 ч. на дорогу)`;
-    else hoursLabel = `Выбрано: ${h} ч. (+1 ч. на дорогу)`;
+    if (isVolUnit && !CLIENT.unknownVolume) hoursLabel = `Расчётное время работы: ${h} ч. (+${travelH} ч. на дорогу)`;
+    else if (isVolUnit && CLIENT.unknownVolume) hoursLabel = `Забронировано: ${h} ч. (+${travelH} ч. на дорогу)`;
+    else hoursLabel = `Выбрано: ${h} ч. (+${travelH} ч. на дорогу)`;
     html += `<div class="info-box" style="background:var(--accent);color:#fff;margin-top:10px;"><b>${hoursLabel}</b></div>`;
     html += '</div>';
   }
@@ -1404,7 +1437,7 @@ function renderClient() {
   }
   html += '</div>';
   if (CLIENT.startHour !== null) {
-    html += `<div class="info-box">Выбрано: <b>${CLIENT.startHour}:00 – ${CLIENT.startHour + neededHours}:00</b> (${neededHours} ч.), + 1 ч. на дорогу</div>`;
+    html += `<div class="info-box">Выбрано: <b>${CLIENT.startHour}:00 – ${CLIENT.startHour + neededHours}:00</b> (${neededHours} ч.), затем 🚗 дорога ${travelH} ч. (до ${Math.min(CLIENT.startHour + neededHours + travelH, 23)}:00)</div>`;
   }
   html += '</div>';
 
@@ -1429,7 +1462,7 @@ function renderClient() {
       html += `<div class="info-row"><span>Количество</span><span>${CLIENT.qty} шт.</span></div>`;
     }
   }
-  html += `<div class="info-row"><span>Длительность</span><span>${calc.hours} ч.</span></div>`;
+  html += `<div class="info-row"><span>Длительность</span><span>${calc.hours} ч. + ${travelH} ч. дорога</span></div>`;
   if (!isUnknownVolumeMode()) {
     html += `<div class="info-row"><span>Базовая стоимость</span><span>${Math.round(calc.base)} ₽</span></div>`;
   } else {
@@ -1468,6 +1501,7 @@ function renderSuccessScreen() {
   if (o.address) html += `<div class="row-item"><span>Адрес</span><b>${escapeHtml(o.address)}</b></div>`;
   html += `<div class="row-item"><span>Дата</span><b>${fmtDate(o.date)} (${dayNames[day]})</b></div>`;
   html += `<div class="row-item"><span>Время визита</span><b>${o.start_hour}:00 – ${o.end_hour}:00</b></div>`;
+  html += `<div class="row-item"><span>Дорога</span><b>+${o.travel_hours || 1} ч. (до ${o.travel_end || (o.end_hour + (o.travel_hours || 1))}:00)</b></div>`;
   if (o.task_desc) html += `<div class="row-item"><span>Задача</span><b>${escapeHtml(o.task_desc)}</b></div>`;
   html += `<div class="row-item" style="border-top:1px solid var(--border);margin-top:8px;padding-top:10px;"><span>Итого</span><b style="color:var(--accent);font-size:17px;">${o.total} ₽</b></div>`;
   html += '</div>';
@@ -1488,6 +1522,7 @@ function copyOrderToClipboard() {
     (o.address ? `Адрес: ${o.address}\n` : '') +
     `Дата: ${fmtDate(o.date)} (${dayNames[day]})\n` +
     `Время визита: ${o.start_hour}:00 – ${o.end_hour}:00\n` +
+    `Дорога: +${o.travel_hours || 1} ч.\n` +
     (o.task_desc ? `Задача: ${o.task_desc}\n` : '') +
     `Итого: ${o.total} ₽`;
   if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -1546,7 +1581,8 @@ async function submitOrder() {
 
   const status = isCustomTask() ? 'pending' : 'confirmed';
   const endHour = CLIENT.startHour + hours;
-  const travelHour = endHour < 23 ? endHour : null;
+  const travelH = getTravelHours(CLIENT.city);
+  const travelEnd = Math.min(endHour + travelH, 23);
 
   const order = {
     city: CLIENT.city, city_fee: calc.fee,
@@ -1555,7 +1591,9 @@ async function submitOrder() {
     params: {area: CLIENT.area, thickness: CLIENT.thickness, qty: CLIENT.qty},
     volume: calc.volume, hours: hours,
     date: CLIENT.date, start_hour: CLIENT.startHour, end_hour: endHour,
-    travel_hour: travelHour,
+    travel_hour: endHour < 23 ? endHour : null,
+    travel_hours: travelH,
+    travel_end: endHour < 23 ? travelEnd : null,
     name: CLIENT.name.trim(), phone: CLIENT.phone, address: CLIENT.address,
     task_desc: CLIENT.taskDesc || '',
     unknown_volume: isUnknownVolumeMode() || false,
@@ -1586,12 +1624,33 @@ function renderAdmin() {
     const labels = {orders: 'Заявки', schedule: 'Расписание', services: 'Услуги', settings: 'Настройки'};
     html += `<button class="${ADMIN.tab === t ? 'active' : ''}" onclick="switchAdminTab('${t}')">${labels[t]}</button>`;
   });
+  html += `<button onclick="manualRefresh()" title="Обновить заявки" style="margin-left:auto;">🔄</button>`;
   html += '</div>';
   if (ADMIN.tab === 'orders') html += renderAdminOrders();
   else if (ADMIN.tab === 'schedule') html += renderAdminSchedule();
   else if (ADMIN.tab === 'services') html += renderAdminServices();
   else if (ADMIN.tab === 'settings') html += renderAdminSettings();
   document.getElementById('adminView').innerHTML = html;
+}
+
+async function manualRefresh() {
+  await loadData();
+  renderAdmin();
+}
+
+function startAdminPoll() {
+  if (ADMIN.pollTimer) clearInterval(ADMIN.pollTimer);
+  ADMIN.pollTimer = setInterval(async () => {
+    if (!IS_ADMIN || ADMIN.tab !== 'orders') return;
+    try {
+      const oldCount = (DATA.orders || []).length;
+      await loadData();
+      const newCount = (DATA.orders || []).length;
+      if (newCount !== oldCount) {
+        renderAdmin();
+      }
+    } catch (e) { /* ignore */ }
+  }, 10000);
 }
 
 function switchAdminTab(t) { ADMIN.tab = t; renderAdmin(); }
@@ -1655,10 +1714,11 @@ function renderAdminOrders() {
     } else {
       addressHtml = `<div class="order-line">Адрес: <span style="color:var(--text-muted);">—</span></div>`;
     }
+    const travelH = o.travel_hours || 1;
     html += `<div class="order-card">
       <div class="order-head">
         <div class="order-num">#${o.number} ${statusBadge(st)}</div>
-        <div class="order-date">${fmtDate(o.date)} | ${o.start_hour}:00–${o.end_hour}:00 (${o.hours} ч.)</div>
+        <div class="order-date">${fmtDate(o.date)} | ${o.start_hour}:00–${o.end_hour}:00 (${o.hours} ч.) + 🚗 ${travelH} ч.</div>
       </div>
       <div class="order-line"><b>${escapeHtml(o.city)} | ${escapeHtml(o.service_name)}</b></div>
       <div class="order-line">${escapeHtml(o.details)}</div>
@@ -1694,7 +1754,7 @@ async function rejectOrder(id) {
 
 function renderAdminSchedule() {
   let html = `<div class="card"><label>Дата</label><input type="date" value="${ADMIN.scheduleDate}" onchange="handleScheduleDateChange(this.value)"></div>`;
-  html += `<div class="card" style="background:var(--yellow);color:var(--yellow-text);border-color:var(--yellow);font-size:13px;">ℹ️ Расписание единое для всех сёл. К каждой заявке автоматически добавляется 1 час на дорогу.</div>`;
+  html += `<div class="card" style="background:var(--yellow);color:var(--yellow-text);border-color:var(--yellow);font-size:13px;">ℹ️ К каждой заявке добавляется время на дорогу согласно настройке села (🚗 жёлтые плитки).</div>`;
   const day = dayOfWeek(ADMIN.scheduleDate);
   const slots = getDaySlots(ADMIN.scheduleDate);
   html += `<div class="card">
@@ -1794,6 +1854,7 @@ function renderMoveModal() {
   const slots = getDaySlots(MOVE_ORDER.date);
   const day = dayOfWeek(MOVE_ORDER.date);
   const needed = o.hours;
+  const travel = getTravelHours(MOVE_ORDER.city);
   let html = '<div class="modal-bg" onclick="closeModal(event)"><div class="modal" onclick="event.stopPropagation()">';
   html += `<h3>Перенос заявки #${o.number}</h3>`;
   html += '<div class="field"><label>Новая дата</label>';
@@ -1803,13 +1864,13 @@ function renderMoveModal() {
     html += `<option value="${escapeHtml(c.name)}" ${c.name === MOVE_ORDER.city ? 'selected' : ''}>${escapeHtml(c.name)}</option>`;
   });
   html += '</select></div>';
-  html += '<div class="field"><label>Новый стартовый час (нужно ' + needed + ' ч. + 1 ч. на дорогу)</label>';
+  html += '<div class="field"><label>Новый стартовый час (нужно ' + needed + ' ч. + 🚗 ' + travel + ' ч. дороги)</label>';
   html += '<div class="slots-grid">';
   for (let h = 5; h <= 23; h++) {
     const st = slots[h];
     let effectivelyFree = st.type === 'free';
     if ((st.type === 'busy' || st.type === 'travel') && st.order.id === o.id) effectivelyFree = true;
-    if (effectivelyFree && findContiguousFreeExcluding(slots, h, needed, o.id)) {
+    if (effectivelyFree && findContiguousFreeExcluding(slots, h, needed + travel, o.id)) {
       const selected = MOVE_ORDER.startHour === h;
       const coef = coefficientFor(h, day);
       const badge = coef ? `<span class="badge badge-${coef.color}">×${coef.multiplier}</span>` : '';
@@ -1880,12 +1941,15 @@ async function saveMove() {
   if (DATA.min_order > 0 && subtotal < DATA.min_order) subtotal = DATA.min_order;
   const cityFee = getCityFee(MOVE_ORDER.city);
   const newTotal = Math.round(subtotal) + cityFee;
+  const travelH = getTravelHours(MOVE_ORDER.city);
   o.date = MOVE_ORDER.date;
   o.city = MOVE_ORDER.city;
   o.city_fee = cityFee;
   o.start_hour = MOVE_ORDER.startHour;
   o.end_hour = MOVE_ORDER.startHour + hours;
   o.travel_hour = (o.end_hour < 23) ? o.end_hour : null;
+  o.travel_hours = travelH;
+  o.travel_end = (o.end_hour < 23) ? Math.min(o.end_hour + travelH, 23) : null;
   o.total = newTotal;
   let detailsText;
   if (o.unknown_volume) {
@@ -1992,7 +2056,7 @@ function renderAdminSettings() {
   </div>`;
 
   html += `<div class="card">
-    <h4 style="margin-bottom:10px;">Города и стоимость выезда</h4>
+    <h4 style="margin-bottom:10px;">Города, выезд и часы дороги</h4>
     <div class="row" style="margin-bottom:10px;">
       <input type="text" id="newCityName" placeholder="Название">
       <input type="number" id="newCityFee" placeholder="Выезд ₽" value="0" style="max-width:100px;flex:0 0 100px;">
@@ -2003,10 +2067,12 @@ function renderAdminSettings() {
     const label = ids.length ? `${ids.length} услуг` : 'все услуги';
     html += `<div class="city-chip">
       <span class="city-name">${escapeHtml(c.name)}</span>
-      <input type="number" class="fee-input" value="${c.fee}" onchange="updateCityFee(${i}, this.value)">
+      <input type="number" class="fee-input" value="${c.fee}" onchange="updateCityFee(${i}, this.value)" title="Стоимость выезда, ₽">
       <span class="fee-suffix">₽</span>
+      <input type="number" class="fee-input" value="${c.travel_hours || 1}" min="1" max="10" onchange="updateCityTravel(${i}, this.value)" title="Часов на дорогу">
+      <span class="fee-suffix">ч.🚗</span>
       <button class="svc-btn" onclick="openCityServicesModal(${i})">🛠 ${label}</button>
-      <button class="copy-btn" onclick="copyCityServices(${i})">📋 Копировать</button>
+      <button class="copy-btn" onclick="copyCityServices(${i})">📋</button>
       <button onclick="deleteCity(${i})">×</button>
     </div>`;
   });
@@ -2160,12 +2226,17 @@ async function addCity() {
   const name = nameEl.value.trim();
   const fee = parseFloat(feeEl.value) || 0;
   if (!name || DATA.cities.some(c => c.name === name)) return;
-  DATA.cities.push({name: name, fee: fee, service_ids: []});
+  DATA.cities.push({name: name, fee: fee, travel_hours: 1, service_ids: []});
   await saveData();
   renderAdmin();
 }
 async function updateCityFee(i, val) {
   DATA.cities[i].fee = parseFloat(val) || 0;
+  await saveData();
+  renderAdmin();
+}
+async function updateCityTravel(i, val) {
+  DATA.cities[i].travel_hours = Math.max(1, parseInt(val) || 1);
   await saveData();
   renderAdmin();
 }
@@ -2176,7 +2247,6 @@ async function deleteCity(i) {
   renderAdmin();
 }
 
-/* ===== Услуги для города ===== */
 function openCityServicesModal(ci) {
   const city = DATA.cities[ci];
   if (!city) return;
@@ -2349,7 +2419,10 @@ async function resetData() {
 }
 function getDefaultData() {
   return {
-    "cities": [{"name": "Варна", "fee": 0, "service_ids": []}, {"name": "Покровка", "fee": 300, "service_ids": []}],
+    "cities": [
+      {"name": "Варна", "fee": 0, "travel_hours": 1, "service_ids": []},
+      {"name": "Покровка", "fee": 300, "travel_hours": 1, "service_ids": []}
+    ],
     "min_order": 1000,
     "coefficient": 1.5,
     "night_hours": [5, 6, 20, 21, 22, 23],
@@ -2397,6 +2470,7 @@ async function init() {
     document.getElementById('clientView').classList.add('hidden');
     document.getElementById('adminView').classList.remove('hidden');
     renderAdmin();
+    startAdminPoll();
   } else {
     document.getElementById('brandTitle').textContent = 'Заказ услуг';
     document.getElementById('adminView').classList.add('hidden');
