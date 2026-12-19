@@ -306,16 +306,11 @@ def format_order_message(order):
     lines = [
         f"🆕 Новая заявка #{order.get('number')}",
         f"📍 Село: {order.get('city')}",
+        f"🛠 Услуга: {order.get('service_name')} / {order.get('variant_name')}",
+        f"📝 {order.get('details')}",
     ]
-    tasks = order.get("tasks") or []
-    if tasks:
-        for i, t in enumerate(tasks, 1):
-            lines.append(f"{i}) {t.get('service_name')} / {t.get('variant_name')} — {t.get('details')}")
-            if t.get('task_desc'):
-                lines.append(f"   ✏️ {t.get('task_desc')}")
-    else:
-        lines.append(f"🛠 {order.get('service_name')} / {order.get('variant_name')}")
-        lines.append(f"📝 {order.get('details')}")
+    if order.get('task_desc'):
+        lines.append(f"✏️ Задача: {order.get('task_desc')}")
     lines.append(f"📅 Дата: {order.get('date')}")
     travel = order.get('travel_hours', 1)
     lines.append(f"⏰ Время: {order.get('start_hour')}:00 – {order.get('end_hour')}:00 ({order.get('hours')} ч.)")
@@ -330,7 +325,13 @@ def format_order_message(order):
 
 def render_page(is_admin):
     token = ADMIN_TOKEN if is_admin else ""
-    return HTML_PAGE.replace("__IS_ADMIN__", "true" if is_admin else "false").replace("__ADMIN_TOKEN__", token)
+    manifest = "/manifest-admin.json" if is_admin else "/manifest.json"
+    title = "Админ-панель" if is_admin else "Заказ услуг"
+    html = HTML_PAGE.replace("__IS_ADMIN__", "true" if is_admin else "false")
+    html = html.replace("__ADMIN_TOKEN__", token)
+    html = html.replace("__MANIFEST__", manifest)
+    html = html.replace("__TITLE__", title)
+    return html
 
 
 def is_admin_request():
@@ -373,6 +374,22 @@ def manifest():
         "start_url": "/",
         "display": "standalone",
         "background_color": "#F3F4F6",
+        "theme_color": "#2563EB",
+        "icons": [
+            {"src": "/icon-192.png", "sizes": "192x192", "type": "image/svg+xml"},
+            {"src": "/icon-512.png", "sizes": "512x512", "type": "image/svg+xml"}
+        ]
+    })
+
+
+@app.route('/manifest-admin.json')
+def manifest_admin():
+    return jsonify({
+        "name": "Админ-панель — Заказ услуг",
+        "short_name": "Админка",
+        "start_url": "/" + ADMIN_SECRET,
+        "display": "standalone",
+        "background_color": "#0F172A",
         "theme_color": "#2563EB",
         "icons": [
             {"src": "/icon-192.png", "sizes": "192x192", "type": "image/svg+xml"},
@@ -512,11 +529,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Заказ услуг</title>
-<link rel="manifest" href="/manifest.json">
+<title>__TITLE__</title>
+<link rel="manifest" href="__MANIFEST__">
 <meta name="theme-color" content="#2563EB">
 <meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-title" content="Заказ услуг">
+<meta name="apple-mobile-web-app-title" content="__TITLE__">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <style>
 :root {
@@ -566,134 +583,52 @@ body {
   transition: background 0.2s, color 0.2s;
 }
 .topbar {
-  position: sticky;
-  top: 0;
-  z-index: 100;
-  background: var(--card);
-  border-bottom: 1px solid var(--border);
-  padding: 10px 12px;
-  display: flex;
-  gap: 8px;
-  align-items: center;
-  justify-content: space-between;
+  position: sticky; top: 0; z-index: 100;
+  background: var(--card); border-bottom: 1px solid var(--border);
+  padding: 10px 12px; display: flex; gap: 8px; align-items: center; justify-content: space-between;
 }
-.brand {
-  font-size: 16px;
-  font-weight: 700;
-  color: var(--text);
-}
+.brand { font-size: 16px; font-weight: 700; color: var(--text); }
 .theme-btn {
-  width: 40px;
-  height: 40px;
-  border-radius: 10px;
-  border: 1px solid var(--border);
-  background: var(--card);
-  color: var(--text);
-  font-size: 18px;
-  cursor: pointer;
-  display: flex;
-  align-items: center;
-  justify-content: center;
+  width: 40px; height: 40px; border-radius: 10px; border: 1px solid var(--border);
+  background: var(--card); color: var(--text); font-size: 18px; cursor: pointer;
+  display: flex; align-items: center; justify-content: center;
 }
-.container {
-  max-width: 720px;
-  margin: 0 auto;
-  padding: 16px 12px 100px;
-}
+.container { max-width: 720px; margin: 0 auto; padding: 16px 12px 100px; }
 .card {
-  background: var(--card);
-  border-radius: 14px;
-  padding: 16px;
-  margin-bottom: 14px;
-  box-shadow: var(--shadow);
-  border: 1px solid var(--border);
+  background: var(--card); border-radius: 14px; padding: 16px; margin-bottom: 14px;
+  box-shadow: var(--shadow); border: 1px solid var(--border);
 }
-.card h3 {
-  font-size: 16px;
-  margin-bottom: 12px;
-  color: var(--text);
-}
+.card h3 { font-size: 16px; margin-bottom: 12px; color: var(--text); }
 .step-num {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 26px;
-  height: 26px;
-  border-radius: 50%;
-  background: var(--accent);
-  color: #fff;
-  font-size: 13px;
-  font-weight: 700;
-  margin-right: 8px;
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 26px; height: 26px; border-radius: 50%; background: var(--accent);
+  color: #fff; font-size: 13px; font-weight: 700; margin-right: 8px;
 }
-label {
-  display: block;
-  font-size: 13px;
-  color: var(--text-muted);
-  margin-bottom: 6px;
-  font-weight: 500;
-}
+label { display: block; font-size: 13px; color: var(--text-muted); margin-bottom: 6px; font-weight: 500; }
 select, input[type="text"], input[type="number"], input[type="tel"], input[type="date"], textarea {
-  width: 100%;
-  padding: 11px 12px;
-  border-radius: 10px;
-  border: 1px solid var(--border);
-  background: var(--input-bg);
-  color: var(--text);
-  font-size: 15px;
-  outline: none;
-  transition: border-color 0.2s;
-  -webkit-appearance: none;
-  appearance: none;
-  font-family: inherit;
+  width: 100%; padding: 11px 12px; border-radius: 10px; border: 1px solid var(--border);
+  background: var(--input-bg); color: var(--text); font-size: 15px; outline: none;
+  transition: border-color 0.2s; -webkit-appearance: none; appearance: none; font-family: inherit;
 }
 textarea { resize: vertical; min-height: 70px; }
 select:focus, input:focus, textarea:focus { border-color: var(--accent); }
 .field { margin-bottom: 12px; }
 .btn {
-  padding: 11px 18px;
-  border-radius: 10px;
-  border: none;
-  font-size: 15px;
-  font-weight: 600;
-  cursor: pointer;
-  transition: opacity 0.2s;
-  background: var(--accent);
-  color: #fff;
+  padding: 11px 18px; border-radius: 10px; border: none; font-size: 15px; font-weight: 600;
+  cursor: pointer; transition: opacity 0.2s; background: var(--accent); color: #fff;
 }
 .btn:active { opacity: 0.8; }
 .btn-sm { padding: 7px 12px; font-size: 13px; }
 .btn-red { background: var(--danger); }
 .btn-green { background: #10B981; }
 .btn-gray { background: var(--text-muted); }
-.btn-outline {
-  background: var(--card);
-  color: var(--text);
-  border: 1px solid var(--border);
-}
-.slots-grid {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 6px;
-}
+.btn-outline { background: var(--card); color: var(--text); border: 1px solid var(--border); }
+.slots-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
 .slot {
-  position: relative;
-  padding: 9px 2px;
-  border-radius: 9px;
-  border: 1px solid var(--border);
-  background: var(--green);
-  color: var(--green-text);
-  font-size: 13px;
-  font-weight: 600;
-  cursor: pointer;
-  text-align: center;
-  transition: all 0.15s;
-  user-select: none;
-  min-height: 40px;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
+  position: relative; padding: 9px 2px; border-radius: 9px; border: 1px solid var(--border);
+  background: var(--green); color: var(--green-text); font-size: 13px; font-weight: 600;
+  cursor: pointer; text-align: center; transition: all 0.15s; user-select: none; min-height: 40px;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
 }
 .slot:hover { transform: translateY(-1px); }
 .slot.busy { background: var(--red-bg); color: var(--red-text); cursor: not-allowed; opacity: 0.8; }
@@ -706,8 +641,8 @@ select:focus, input:focus, textarea:focus { border-color: var(--accent); }
 .slot.travel { background: #FEF3C7; color: #92400E; cursor: pointer; border-color: #F59E0B; font-style: italic; }
 [data-theme="dark"] .slot.travel { background: #78350F; color: #FDE68A; border-color: #F59E0B; }
 .slot .badge {
-  position: absolute; top: -5px; right: -3px; color: #fff;
-  font-size: 9px; padding: 1px 5px; border-radius: 6px; font-weight: 700;
+  position: absolute; top: -5px; right: -3px; color: #fff; font-size: 9px;
+  padding: 1px 5px; border-radius: 6px; font-weight: 700;
 }
 .badge-yellow { background: #F59E0B; }
 .badge-orange { background: #EA580C; }
@@ -726,41 +661,20 @@ select:focus, input:focus, textarea:focus { border-color: var(--accent); }
 [data-theme="dark"] .slot-closed-orange { background: #7C2D12; color: #FED7AA; }
 [data-theme="dark"] .slot-closed-gray { background: #334155; color: #CBD5E1; }
 [data-theme="dark"] .slot-closed-red { background: #7F1D1D; color: #FCA5A5; }
-.info-box {
-  background: var(--bg); border-radius: 10px; padding: 12px;
-  margin-top: 10px; font-size: 14px; border: 1px solid var(--border);
-}
-.info-row {
-  display: flex; justify-content: space-between; padding: 4px 0;
-  font-size: 14px; gap: 8px;
-}
+.info-box { background: var(--bg); border-radius: 10px; padding: 12px; margin-top: 10px; font-size: 14px; border: 1px solid var(--border); }
+.info-row { display: flex; justify-content: space-between; padding: 4px 0; font-size: 14px; gap: 8px; }
 .info-row span:last-child { text-align: right; }
-.info-row.total {
-  font-weight: 700; font-size: 16px; border-top: 1px solid var(--border);
-  margin-top: 6px; padding-top: 10px;
-}
+.info-row.total { font-weight: 700; font-size: 16px; border-top: 1px solid var(--border); margin-top: 6px; padding-top: 10px; }
 .hidden { display: none !important; }
-.admin-tabs {
-  display: flex; gap: 6px; overflow-x: auto; padding-bottom: 4px;
-  margin-bottom: 14px; -webkit-overflow-scrolling: touch;
-}
+.admin-tabs { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 4px; margin-bottom: 14px; -webkit-overflow-scrolling: touch; }
 .admin-tabs button {
-  white-space: nowrap; padding: 9px 16px; border-radius: 10px;
-  border: 1px solid var(--border); background: var(--card);
-  color: var(--text-muted); font-size: 14px; font-weight: 600;
+  white-space: nowrap; padding: 9px 16px; border-radius: 10px; border: 1px solid var(--border);
+  background: var(--card); color: var(--text-muted); font-size: 14px; font-weight: 600;
   cursor: pointer; flex-shrink: 0;
 }
-.admin-tabs button.active {
-  background: var(--accent); color: #fff; border-color: var(--accent);
-}
-.order-card {
-  background: var(--card); border-radius: 12px; padding: 14px;
-  margin-bottom: 12px; border: 1px solid var(--border); box-shadow: var(--shadow);
-}
-.order-head {
-  display: flex; justify-content: space-between; align-items: flex-start;
-  margin-bottom: 8px; gap: 8px;
-}
+.admin-tabs button.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+.order-card { background: var(--card); border-radius: 12px; padding: 14px; margin-bottom: 12px; border: 1px solid var(--border); box-shadow: var(--shadow); }
+.order-head { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 8px; gap: 8px; }
 .order-num { font-weight: 700; font-size: 16px; color: var(--accent); }
 .order-date { font-size: 12px; color: var(--text-muted); text-align: right; line-height: 1.4; }
 .order-line { font-size: 14px; margin-bottom: 4px; }
@@ -768,135 +682,62 @@ select:focus, input:focus, textarea:focus { border-color: var(--accent); }
 .order-actions { display: flex; gap: 8px; margin-top: 10px; align-items: center; flex-wrap: wrap; }
 .contact-btns { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
 .contact-btns a {
-  display: inline-flex; align-items: center; gap: 4px;
-  padding: 7px 11px; border-radius: 8px; text-decoration: none;
-  font-weight: 600; font-size: 13px; color: #fff;
+  display: inline-flex; align-items: center; gap: 4px; padding: 7px 11px;
+  border-radius: 8px; text-decoration: none; font-weight: 600; font-size: 13px; color: #fff;
 }
 .contact-btns a.call { background: var(--accent); }
 .contact-btns a.max { background: #7C3AED; }
 .contact-btns a.maps { background: #16A34A; }
-.status-badge {
-  display: inline-block; padding: 3px 9px; border-radius: 6px;
-  font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.3px;
-}
+.status-badge { display: inline-block; padding: 3px 9px; border-radius: 6px; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.3px; }
 .status-pending { background: #FEF3C7; color: #92400E; }
 .status-confirmed { background: #D1FAE5; color: #065F46; }
 .status-rejected { background: #FEE2E2; color: #991B1B; }
 [data-theme="dark"] .status-pending { background: #78350F; color: #FDE68A; }
 [data-theme="dark"] .status-confirmed { background: #064E3B; color: #6EE7B7; }
 [data-theme="dark"] .status-rejected { background: #7F1D1D; color: #FCA5A5; }
-.city-schedule { margin-bottom: 14px; }
 .city-head { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
 .city-head h4 { flex: 1; font-size: 15px; }
-.service-card {
-  background: var(--card); border-radius: 12px; padding: 14px;
-  margin-bottom: 12px; border: 1px solid var(--border); box-shadow: var(--shadow);
-}
+.service-card { background: var(--card); border-radius: 12px; padding: 14px; margin-bottom: 12px; border: 1px solid var(--border); box-shadow: var(--shadow); }
 .service-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
 .service-head h4 { font-size: 15px; }
-.variant-row {
-  display: grid; grid-template-columns: 1fr 80px 70px 70px 30px;
-  gap: 6px; margin-bottom: 8px; align-items: center;
-}
+.variant-row { display: grid; grid-template-columns: 1fr 80px 70px 70px 30px; gap: 6px; margin-bottom: 8px; align-items: center; }
 .variant-row input, .variant-row select { padding: 7px 6px; font-size: 13px; }
-.variant-row .del-btn {
-  padding: 6px; border-radius: 8px; border: none;
-  background: var(--danger); color: #fff; cursor: pointer; font-size: 14px;
-}
+.variant-row .del-btn { padding: 6px; border-radius: 8px; border: none; background: var(--danger); color: #fff; cursor: pointer; font-size: 14px; }
 .row { display: flex; gap: 8px; align-items: center; }
 .row input { flex: 1; }
 .city-chip {
-  display: flex; align-items: center; justify-content: space-between;
-  gap: 8px; padding: 9px 12px; background: var(--bg);
-  border-radius: 9px; margin-bottom: 6px;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 9px 12px; background: var(--bg); border-radius: 9px; margin-bottom: 6px;
   border: 1px solid var(--border); font-size: 14px; flex-wrap: wrap;
 }
 .city-chip .city-name { flex: 1; min-width: 80px; }
 .city-chip input.fee-input { width: 70px; padding: 6px 8px; font-size: 13px; border-radius: 8px; }
 .city-chip .fee-suffix { font-size: 12px; color: var(--text-muted); }
-.city-chip button {
-  background: var(--danger); color: #fff; border: none;
-  border-radius: 6px; width: 24px; height: 24px;
-  cursor: pointer; font-size: 14px; flex-shrink: 0;
-}
-.city-chip button.svc-btn {
-  background: var(--accent); width: auto; padding: 4px 8px; font-size: 12px; height: auto;
-}
-.city-chip button.copy-btn {
-  background: var(--text-muted); width: auto; padding: 4px 8px; font-size: 12px; height: auto;
-}
-.hours-grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 5px; }
-.hour-btn {
-  padding: 8px 2px; border-radius: 8px; border: 1px solid var(--border);
-  background: var(--card); color: var(--text); font-size: 12px; font-weight: 600;
-  cursor: pointer; text-align: center;
-}
-.hour-btn.active { background: #F59E0B; color: #fff; border-color: #F59E0B; }
-.counter {
-  display: flex; align-items: center; justify-content: center; gap: 12px;
-  background: var(--bg); border-radius: 10px; padding: 10px; border: 1px solid var(--border);
-}
-.counter button {
-  width: 40px; height: 40px; border-radius: 10px; border: none;
-  background: var(--accent); color: #fff; font-size: 20px; font-weight: 700;
-  cursor: pointer; line-height: 1;
-}
+.city-chip button { background: var(--danger); color: #fff; border: none; border-radius: 6px; width: 24px; height: 24px; cursor: pointer; font-size: 14px; flex-shrink: 0; }
+.counter { display: flex; align-items: center; justify-content: center; gap: 12px; background: var(--bg); border-radius: 10px; padding: 10px; border: 1px solid var(--border); }
+.counter button { width: 40px; height: 40px; border-radius: 10px; border: none; background: var(--accent); color: #fff; font-size: 20px; font-weight: 700; cursor: pointer; line-height: 1; }
 .counter button:disabled { background: var(--gray-bg); color: var(--gray-text); cursor: not-allowed; opacity: 0.6; }
 .counter .val { font-size: 18px; font-weight: 700; min-width: 60px; text-align: center; }
-.toggle-label {
-  display: flex; align-items: center; gap: 8px; padding: 10px 12px;
-  background: var(--bg); border-radius: 10px; border: 1px solid var(--border);
-  cursor: pointer; font-size: 14px; margin-bottom: 12px; user-select: none;
-}
+.toggle-label { display: flex; align-items: center; gap: 8px; padding: 10px 12px; background: var(--bg); border-radius: 10px; border: 1px solid var(--border); cursor: pointer; font-size: 14px; margin-bottom: 12px; user-select: none; }
 .toggle-label input { width: 18px; height: 18px; flex-shrink: 0; }
 .photo-btns { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
-.photo-btns button {
-  flex: 1; min-width: 130px; padding: 10px 12px; border-radius: 10px;
-  border: 1px solid var(--border); background: var(--card); color: var(--text);
-  font-size: 14px; font-weight: 600; cursor: pointer;
-}
+.photo-btns button { flex: 1; min-width: 130px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border); background: var(--card); color: var(--text); font-size: 14px; font-weight: 600; cursor: pointer; }
 .thumbs-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; margin-top: 10px; }
-.thumb {
-  position: relative; aspect-ratio: 1; border-radius: 8px; overflow: hidden;
-  border: 1px solid var(--border); background: var(--bg);
-}
+.thumb { position: relative; aspect-ratio: 1; border-radius: 8px; overflow: hidden; border: 1px solid var(--border); background: var(--bg); }
 .thumb img { width: 100%; height: 100%; object-fit: cover; display: block; cursor: pointer; }
-.thumb .del {
-  position: absolute; top: 2px; right: 2px; width: 20px; height: 20px;
-  border-radius: 50%; background: rgba(0,0,0,0.65); color: #fff; border: none;
-  font-size: 13px; line-height: 1; cursor: pointer; display: flex;
-  align-items: center; justify-content: center;
-}
+.thumb .del { position: absolute; top: 2px; right: 2px; width: 20px; height: 20px; border-radius: 50%; background: rgba(0,0,0,0.65); color: #fff; border: none; font-size: 13px; line-height: 1; cursor: pointer; display: flex; align-items: center; justify-content: center; }
 .admin-photos { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-top: 8px; }
 .admin-photos .thumb img { cursor: zoom-in; }
-.lightbox {
-  position: fixed; inset: 0; background: rgba(0,0,0,0.9); z-index: 1000;
-  display: flex; align-items: center; justify-content: center; padding: 20px; cursor: zoom-out;
-}
+.lightbox { position: fixed; inset: 0; background: rgba(0,0,0,0.9); z-index: 1000; display: flex; align-items: center; justify-content: center; padding: 20px; cursor: zoom-out; }
 .lightbox img { max-width: 100%; max-height: 100%; object-fit: contain; }
-.modal-bg {
-  position: fixed; inset: 0; background: rgba(0,0,0,0.6); z-index: 999;
-  display: flex; align-items: center; justify-content: center;
-  padding: 16px; overflow-y: auto;
-}
-.modal {
-  background: var(--card); border-radius: 14px; padding: 18px;
-  max-width: 500px; width: 100%; max-height: 90vh; overflow-y: auto;
-  border: 1px solid var(--border);
-}
+.modal-bg { position: fixed; inset: 0; background: rgba(0,0,0,0.6); z-index: 999; display: flex; align-items: center; justify-content: center; padding: 16px; overflow-y: auto; }
+.modal { background: var(--card); border-radius: 14px; padding: 18px; max-width: 500px; width: 100%; max-height: 90vh; overflow-y: auto; border: 1px solid var(--border); }
 .modal h3 { font-size: 16px; margin-bottom: 12px; }
 .day-picker { display: flex; gap: 4px; margin-bottom: 8px; flex-wrap: wrap; }
-.day-picker button {
-  padding: 6px 10px; border-radius: 8px; border: 1px solid var(--border);
-  background: var(--card); color: var(--text); font-size: 12px; font-weight: 600;
-  cursor: pointer; flex: 1; min-width: 40px;
-}
+.day-picker button { padding: 6px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--card); color: var(--text); font-size: 12px; font-weight: 600; cursor: pointer; flex: 1; min-width: 40px; }
 .day-picker button.active { background: var(--accent); color: #fff; border-color: var(--accent); }
 .color-pick { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 4px; }
-.color-pick button {
-  width: 32px; height: 32px; border-radius: 8px; border: 2px solid transparent;
-  cursor: pointer; padding: 0;
-}
+.color-pick button { width: 32px; height: 32px; border-radius: 8px; border: 2px solid transparent; cursor: pointer; padding: 0; }
 .color-pick button.active { border-color: var(--text); }
 .color-pick .c-yellow { background: #F59E0B; }
 .color-pick .c-orange { background: #EA580C; }
@@ -904,53 +745,16 @@ select:focus, input:focus, textarea:focus { border-color: var(--accent); }
 .color-pick .c-red { background: #DC2626; }
 .color-pick .c-blue { background: #3B82F6; }
 .color-pick .c-gray { background: #6B7280; }
-.coef-card {
-  border: 1px solid var(--border); border-radius: 10px;
-  padding: 12px; margin-bottom: 10px; background: var(--bg);
-}
-.coef-card .head { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; }
-.coef-card .head input.name { flex: 1; }
-.coef-card .head input.mult { width: 70px; }
-.coef-card .head button {
-  background: var(--danger); color: #fff; border: none;
-  border-radius: 6px; width: 24px; height: 24px; cursor: pointer; font-size: 14px;
-}
-.coef-card .sub-label { font-size: 12px; color: var(--text-muted); margin-top: 8px; margin-bottom: 4px; }
-.status-card {
-  border: 1px solid var(--border); border-radius: 10px;
-  padding: 12px; margin-bottom: 10px; background: var(--bg);
-}
-.status-card .head { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; }
-.status-card .head input { flex: 1; }
-.status-card .head button {
-  background: var(--danger); color: #fff; border: none;
-  border-radius: 6px; width: 24px; height: 24px; cursor: pointer; font-size: 14px;
-}
-.success-card {
-  background: var(--card); border-radius: 16px; padding: 24px 18px;
-  border: 2px solid var(--green); text-align: center; margin-bottom: 14px;
-}
+.success-card { background: var(--card); border-radius: 16px; padding: 24px 18px; border: 2px solid var(--green); text-align: center; margin-bottom: 14px; }
 .success-card h2 { font-size: 22px; margin-bottom: 12px; color: var(--green-text); }
 .success-icon { font-size: 56px; margin-bottom: 8px; }
-.success-details {
-  text-align: left; background: var(--bg); border-radius: 12px;
-  padding: 14px; margin: 16px 0; border: 1px solid var(--border); font-size: 14px;
-}
+.success-details { text-align: left; background: var(--bg); border-radius: 12px; padding: 14px; margin: 16px 0; border: 1px solid var(--border); font-size: 14px; }
 .success-details .row-item { padding: 5px 0; display: flex; justify-content: space-between; gap: 8px; }
 .success-details .row-item b { text-align: right; }
-.task-box {
-  border: 1px solid var(--border); border-radius: 12px;
-  padding: 12px; margin-bottom: 10px; background: var(--bg);
-}
-.task-head {
-  display: flex; justify-content: space-between; align-items: center;
-  margin-bottom: 10px; gap: 8px;
-}
+.task-box { border: 1px solid var(--border); border-radius: 12px; padding: 12px; margin-bottom: 10px; background: var(--bg); }
+.task-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; gap: 8px; }
 .task-head h4 { font-size: 14px; }
-.task-head button {
-  background: var(--danger); color: #fff; border: none;
-  border-radius: 6px; padding: 4px 10px; cursor: pointer; font-size: 12px;
-}
+.task-head button { background: var(--danger); color: #fff; border: none; border-radius: 6px; padding: 4px 10px; cursor: pointer; font-size: 12px; }
 @media (max-width: 480px) {
   .variant-row { grid-template-columns: 1fr 60px 55px 55px 26px; gap: 4px; }
   .variant-row input, .variant-row select { font-size: 12px; padding: 6px 4px; }
@@ -964,7 +768,7 @@ select:focus, input:focus, textarea:focus { border-color: var(--accent); }
 </head>
 <body>
 <div class="topbar">
-  <div class="brand" id="brandTitle">Заказ услуг</div>
+  <div class="brand" id="brandTitle">__TITLE__</div>
   <button class="theme-btn" onclick="toggleTheme()" id="themeBtn">🌙</button>
 </div>
 <div class="container" id="clientView"></div>
@@ -985,8 +789,7 @@ let CLIENT = {
 };
 let SUCCESS_ORDER = null;
 let ADMIN = {
-  tab: 'orders', scheduleDate: '', serviceNewName: '',
-  weeklyDay: 0, maxToken: '', maxChatId: '',
+  tab: 'orders', scheduleDate: '', weeklyDay: 0,
   copyBuffer: null, pollTimer: null
 };
 let MOVE_ORDER = null;
@@ -1025,9 +828,7 @@ async function loadData() {
     headers: IS_ADMIN ? {'X-Admin-Token': ADMIN_TOKEN} : {}
   });
   const d = await res.json();
-  if (!IS_ADMIN && d.orders_busy) {
-    d.orders = d.orders_busy;
-  }
+  if (!IS_ADMIN && d.orders_busy) d.orders = d.orders_busy;
   d.coefficients = d.coefficients || [];
   d.slot_statuses = d.slot_statuses || [];
   d.weekly_schedule = d.weekly_schedule || {};
@@ -1038,8 +839,6 @@ async function loadData() {
   d.maxToken = d.maxToken || "";
   d.maxChatId = d.maxChatId || "";
   DATA = d;
-  ADMIN.maxToken = d.maxToken;
-  ADMIN.maxChatId = d.maxChatId;
 }
 async function saveData() {
   await fetch('/api/data', {
@@ -1108,9 +907,7 @@ function calcTaskHours(t) {
 }
 function calcHours() {
   let total = 0;
-  CLIENT.tasks.forEach(t => {
-    if (t.serviceId) total += calcTaskHours(t);
-  });
+  CLIENT.tasks.forEach(t => { if (t.serviceId) total += calcTaskHours(t); });
   return Math.max(1, total);
 }
 function coefficientFor(hour, day) {
@@ -1587,9 +1384,7 @@ function renderClient() {
   });
   html += '</select></div></div>';
   html += '<div class="card"><h3><span class="step-num">2</span>Задачи</h3>';
-  CLIENT.tasks.forEach((t, idx) => {
-    html += renderTaskCard(t, idx, avail, travelH);
-  });
+  CLIENT.tasks.forEach((t, idx) => { html += renderTaskCard(t, idx, avail, travelH); });
   html += `<button class="btn btn-outline" style="width:100%;" onclick="addTask()">+ Добавить задачу</button>`;
   const h = calcHours();
   html += `<div class="info-box" style="background:var(--accent);color:#fff;margin-top:12px;"><b>Расчётное время: ${h} ч. (+${travelH} ч. на дорогу)</b></div>`;
@@ -1620,12 +1415,8 @@ function renderClient() {
     html += `<div class="info-row"><span>Задача ${idx + 1}</span><span>${s ? escapeHtml(s.name) : ''} / ${v ? escapeHtml(v.name) : ''}</span></div>`;
   });
   html += `<div class="info-row"><span>Время работы</span><span>${calc.hours} ч. + ${travelH} ч. дорога</span></div>`;
-  if (calc.minApplied) {
-    html += `<div class="info-row"><span>Применена минимальная сумма: ${DATA.min_order} ₽</span><span></span></div>`;
-  }
-  if (calc.fee > 0) {
-    html += `<div class="info-row"><span>Выезд в ${escapeHtml(CLIENT.city)}</span><span>+${calc.fee} ₽</span></div>`;
-  }
+  if (calc.minApplied) html += `<div class="info-row"><span>Применена минимальная сумма: ${DATA.min_order} ₽</span><span></span></div>`;
+  if (calc.fee > 0) html += `<div class="info-row"><span>Выезд в ${escapeHtml(CLIENT.city)}</span><span>+${calc.fee} ₽</span></div>`;
   html += `<div class="info-row total"><span>Итого</span><span>${calc.total} ₽</span></div>`;
   html += '</div>';
   html += '<button class="btn" style="width:100%;margin-top:12px;" onclick="submitOrder()">Оформить заявку</button>';
@@ -2153,7 +1944,9 @@ init();
 </body>
 </html>
 """
+
 ensure_db_schema()
+
 if __name__ == '__main__':
     port = int(os.environ.get('PORT', 5000))
     app.run(host='0.0.0.0', port=port)
