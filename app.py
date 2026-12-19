@@ -12,7 +12,6 @@ except ImportError:
 
 app = Flask(__name__)
 
-# Резервный путь к файлу (если DATABASE_URL не задан)
 if os.path.exists('/var/data'):
     DATA_FILE = '/var/data/app_data.json'
 elif os.path.exists('/content/drive/MyDrive'):
@@ -307,11 +306,16 @@ def format_order_message(order):
     lines = [
         f"🆕 Новая заявка #{order.get('number')}",
         f"📍 Село: {order.get('city')}",
-        f"🛠 Услуга: {order.get('service_name')} / {order.get('variant_name')}",
-        f"📝 {order.get('details')}",
     ]
-    if order.get('task_desc'):
-        lines.append(f"✏️ Задача: {order.get('task_desc')}")
+    tasks = order.get("tasks") or []
+    if tasks:
+        for i, t in enumerate(tasks, 1):
+            lines.append(f"{i}) {t.get('service_name')} / {t.get('variant_name')} — {t.get('details')}")
+            if t.get('task_desc'):
+                lines.append(f"   ✏️ {t.get('task_desc')}")
+    else:
+        lines.append(f"🛠 {order.get('service_name')} / {order.get('variant_name')}")
+        lines.append(f"📝 {order.get('details')}")
     lines.append(f"📅 Дата: {order.get('date')}")
     travel = order.get('travel_hours', 1)
     lines.append(f"⏰ Время: {order.get('start_hour')}:00 – {order.get('end_hour')}:00 ({order.get('hours')} ч.)")
@@ -332,6 +336,23 @@ def render_page(is_admin):
 def is_admin_request():
     token = request.headers.get("X-Admin-Token", "")
     return token == ADMIN_TOKEN
+
+
+def check_order_conflicts(data, date, start_hour, end_hour):
+    if date in (data.get("schedule") or {}):
+        sc = data["schedule"][date]
+        for h in range(start_hour, end_hour):
+            if sc.get(h) == 'closed' or (isinstance(sc.get(h), dict) and sc.get(h).get('statusId')):
+                return f"Час {h}:00 закрыт в расписании"
+    for o in data.get("orders", []):
+        if o.get("date") != date:
+            continue
+        o_start = o.get("start_hour", 0)
+        o_end = o.get("end_hour", 0)
+        o_travel = o.get("travel_hours", 1) or 1
+        if start_hour < o_end + o_travel and end_hour > o_start:
+            return f"Время пересекается с заявкой #{o.get('number')} ({o_start}:00–{o_end + o_travel}:00)"
+    return None
 
 
 @app.route('/')
@@ -375,6 +396,19 @@ def api_get_data():
     data = load_data()
     if not is_admin_request():
         safe = {k: v for k, v in data.items() if k not in ("orders", "maxToken", "maxChatId")}
+        safe_orders = []
+        for o in data.get("orders", []):
+            safe_orders.append({
+                "id": o.get("id"),
+                "number": o.get("number"),
+                "date": o.get("date"),
+                "start_hour": o.get("start_hour"),
+                "end_hour": o.get("end_hour"),
+                "travel_hours": o.get("travel_hours", 1),
+                "travel_end": o.get("travel_end"),
+                "hours": o.get("hours"),
+            })
+        safe["orders_busy"] = safe_orders
         return jsonify(safe)
     return jsonify(data)
 
@@ -400,22 +434,40 @@ def api_create_order():
     body = request.get_json() or {}
     data = load_data()
     city_name = body.get("city")
-    service_id = body.get("service_id")
     city = next((c for c in data.get("cities", []) if c.get("name") == city_name), None)
     if not city:
         return jsonify({"error": "Неизвестное село"}), 400
-    allowed = city.get("service_ids") or []
-    if allowed and service_id not in allowed:
-        return jsonify({"error": "Услуга недоступна в этом селе"}), 400
+    order = body.get("order") or {}
+    tasks = order.get("tasks") or []
+    if not tasks and order.get("service_id"):
+        tasks = [order]
+    if not tasks:
+        return jsonify({"error": "Нет ни одной задачи"}), 400
+    for t in tasks:
+        sid = t.get("service_id")
+        allowed = city.get("service_ids") or []
+        if allowed and sid not in allowed:
+            return jsonify({"error": "Услуга недоступна в этом селе"}), 400
+    date = order.get("date")
+    start_hour = order.get("start_hour")
+    end_hour = order.get("end_hour")
+    travel_hours = int(order.get("travel_hours") or city.get("travel_hours") or 1)
+    if date is None or start_hour is None or end_hour is None:
+        return jsonify({"error": "Не указаны дата или время"}), 400
+    conflict = check_order_conflicts(data, date, start_hour, end_hour)
+    if conflict:
+        return jsonify({"error": "Это время уже занято: " + conflict + ". Обновите страницу и выберите другое."}), 409
     orders = data.get("orders", [])
     new_id = max([o.get("id", 0) for o in orders], default=0) + 1
-    order = body.get("order") or {}
     order["id"] = new_id
     order["number"] = new_id
+    order["travel_hours"] = travel_hours
+    if order.get("travel_end") is None:
+        order["travel_end"] = min(end_hour + travel_hours, 23)
     orders.append(order)
     data["orders"] = orders
     save_data(data)
-    print(f"[ORDER] Создана заявка #{new_id}: {order.get('city')} / {order.get('service_name')}")
+    print(f"[ORDER] Создана заявка #{new_id}: {order.get('city')} / {len(tasks)} задач(и)")
     notify_async(format_order_message(order))
     return jsonify({"status": "ok", "id": new_id, "number": new_id})
 
@@ -646,6 +698,8 @@ select:focus, input:focus, textarea:focus { border-color: var(--accent); }
 .slot:hover { transform: translateY(-1px); }
 .slot.busy { background: var(--red-bg); color: var(--red-text); cursor: not-allowed; opacity: 0.8; }
 .slot.selected { background: var(--accent); color: #fff; border-color: var(--accent); }
+.slot.travel-selected { background: #FDE68A; color: #78350F; border-color: #F59E0B; font-style: italic; }
+[data-theme="dark"] .slot.travel-selected { background: #92400E; color: #FEF3C7; border-color: #F59E0B; }
 .slot.closed { background: var(--red-bg); color: var(--red-text); cursor: not-allowed; opacity: 0.75; }
 .slot.past { background: var(--gray-bg); color: var(--gray-text); cursor: not-allowed; opacity: 0.6; }
 .slot.booked { background: var(--red-bg); color: var(--red-text); cursor: pointer; opacity: 0.9; border-color: var(--danger); }
@@ -884,6 +938,19 @@ select:focus, input:focus, textarea:focus { border-color: var(--accent); }
 }
 .success-details .row-item { padding: 5px 0; display: flex; justify-content: space-between; gap: 8px; }
 .success-details .row-item b { text-align: right; }
+.task-box {
+  border: 1px solid var(--border); border-radius: 12px;
+  padding: 12px; margin-bottom: 10px; background: var(--bg);
+}
+.task-head {
+  display: flex; justify-content: space-between; align-items: center;
+  margin-bottom: 10px; gap: 8px;
+}
+.task-head h4 { font-size: 14px; }
+.task-head button {
+  background: var(--danger); color: #fff; border: none;
+  border-radius: 6px; padding: 4px 10px; cursor: pointer; font-size: 12px;
+}
 @media (max-width: 480px) {
   .variant-row { grid-template-columns: 1fr 60px 55px 55px 26px; gap: 4px; }
   .variant-row input, .variant-row select { font-size: 12px; padding: 6px 4px; }
@@ -900,46 +967,41 @@ select:focus, input:focus, textarea:focus { border-color: var(--accent); }
   <div class="brand" id="brandTitle">Заказ услуг</div>
   <button class="theme-btn" onclick="toggleTheme()" id="themeBtn">🌙</button>
 </div>
-
 <div class="container" id="clientView"></div>
 <div class="container hidden" id="adminView"></div>
 <div id="modalRoot"></div>
-
 <script>
 const IS_ADMIN = __IS_ADMIN__;
 const ADMIN_TOKEN = "__ADMIN_TOKEN__";
-
 let DATA = null;
 let THEME = localStorage.getItem('theme') || 'light';
 let CLIENT = {
-  city: '', serviceId: '', variantId: '', area: 0, thickness: 0, qty: 1,
-  date: '', startHour: null, selectedHours: [],
+  city: '', date: '', startHour: null, selectedHours: [],
   name: '', phone: '', address: '',
-  unknownVolume: false, manualHours: 1, taskDesc: '',
-  photos: []
+  tasks: [
+    { serviceId: '', variantId: '', area: 0, thickness: 0, qty: 1,
+      unknownVolume: false, manualHours: 1, taskDesc: '', photos: [] }
+  ]
 };
 let SUCCESS_ORDER = null;
 let ADMIN = {
   tab: 'orders', scheduleDate: '', serviceNewName: '',
   weeklyDay: 0, maxToken: '', maxChatId: '',
-  copyBuffer: null, pollTimer: null, lastOrderCount: -1
+  copyBuffer: null, pollTimer: null
 };
 let MOVE_ORDER = null;
-
 document.documentElement.setAttribute('data-theme', THEME);
 function updateThemeBtn() {
   const b = document.getElementById('themeBtn');
   if (b) b.textContent = THEME === 'dark' ? '☀️' : '🌙';
 }
 updateThemeBtn();
-
 function toggleTheme() {
   THEME = THEME === 'dark' ? 'light' : 'dark';
   document.documentElement.setAttribute('data-theme', THEME);
   localStorage.setItem('theme', THEME);
   updateThemeBtn();
 }
-
 function tomorrowStr() {
   const d = new Date(); d.setDate(d.getDate() + 1);
   return d.toISOString().split('T')[0];
@@ -958,12 +1020,14 @@ function escapeHtml(s) {
   return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 function phoneDigits(p) { return (p || '').replace(/\D/g, ''); }
-
 async function loadData() {
   const res = await fetch('/api/data', {
     headers: IS_ADMIN ? {'X-Admin-Token': ADMIN_TOKEN} : {}
   });
   const d = await res.json();
+  if (!IS_ADMIN && d.orders_busy) {
+    d.orders = d.orders_busy;
+  }
   d.coefficients = d.coefficients || [];
   d.slot_statuses = d.slot_statuses || [];
   d.weekly_schedule = d.weekly_schedule || {};
@@ -971,7 +1035,6 @@ async function loadData() {
   d.orders = d.orders || [];
   d.services = d.services || [];
   d.schedule = d.schedule || {};
-  d.service_templates = d.service_templates || [];
   d.maxToken = d.maxToken || "";
   d.maxChatId = d.maxChatId || "";
   DATA = d;
@@ -989,15 +1052,10 @@ async function submitOrderApi(order) {
   const res = await fetch('/api/order', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({
-      city: order.city,
-      service_id: order.service_id,
-      order: order
-    })
+    body: JSON.stringify({ city: order.city, order: order })
   });
   return await res.json();
 }
-
 function getService(id) { return DATA.services.find(s => s.id === id); }
 function getVariant(sid, vid) {
   const s = getService(sid);
@@ -1020,33 +1078,40 @@ function getAvailableServices(cityName) {
 function unitLabel(u) {
   return { m3: '₽/м³', m2: '₽/м²', h: '₽/ч', sht: '₽/шт' }[u] || u;
 }
-function isUnknownVolumeMode() {
-  const v = getVariant(CLIENT.serviceId, CLIENT.variantId);
+function isUnknownVolumeMode(t) {
+  const v = getVariant(t.serviceId, t.variantId);
   if (!v) return false;
   if (v.unit !== 'm3' && v.unit !== 'm2') return false;
-  return CLIENT.unknownVolume;
+  return t.unknownVolume;
 }
-function isManualTaskMode() {
-  const v = getVariant(CLIENT.serviceId, CLIENT.variantId);
+function isManualTaskMode(t) {
+  const v = getVariant(t.serviceId, t.variantId);
   if (!v) return false;
   return v.unit === 'h' || v.unit === 'sht';
 }
-function isCustomTask() { return CLIENT.serviceId === 'custom'; }
-function calcVolume() {
-  const v = getVariant(CLIENT.serviceId, CLIENT.variantId);
+function isCustomTask(t) { return t.serviceId === 'custom'; }
+function calcVolume(t) {
+  const v = getVariant(t.serviceId, t.variantId);
   if (!v) return 0;
-  if (v.unit === 'm3') return CLIENT.area * (CLIENT.thickness / 100);
-  if (v.unit === 'm2') return CLIENT.area;
-  return CLIENT.qty;
+  if (v.unit === 'm3') return t.area * (t.thickness / 100);
+  if (v.unit === 'm2') return t.area;
+  return t.qty;
 }
-function calcHours() {
-  const v = getVariant(CLIENT.serviceId, CLIENT.variantId);
+function calcTaskHours(t) {
+  const v = getVariant(t.serviceId, t.variantId);
   if (!v) return 1;
-  if (isUnknownVolumeMode()) return CLIENT.manualHours;
-  if (isManualTaskMode()) return CLIENT.manualHours;
-  const vol = calcVolume();
+  if (isUnknownVolumeMode(t)) return t.manualHours;
+  if (isManualTaskMode(t)) return t.manualHours;
+  const vol = calcVolume(t);
   const norm = v.norm || 1;
   return Math.max(1, Math.ceil(vol / norm));
+}
+function calcHours() {
+  let total = 0;
+  CLIENT.tasks.forEach(t => {
+    if (t.serviceId) total += calcTaskHours(t);
+  });
+  return Math.max(1, total);
 }
 function coefficientFor(hour, day) {
   const coefs = DATA.coefficients || [];
@@ -1107,67 +1172,56 @@ function getDaySlots(date) {
   }
   return result;
 }
-
 function calcTotal() {
-  const v = getVariant(CLIENT.serviceId, CLIENT.variantId);
-  if (!v) return {base: 0, coef: 0, total: 0, hours: 1, volume: 0, nightApplied: false, minApplied: false, fee: 0, coefInfo: ''};
   const hours = calcHours();
   const day = CLIENT.date ? dayOfWeek(CLIENT.date) : 0;
-  let base = 0, coefAdd = 0, nightApplied = false, coefInfo = '';
-
-  if (v.unit === 'h') {
-    if (CLIENT.startHour === null) {
-      base = v.price * hours;
-    } else {
+  let base = 0, coefAdd = 0, coefInfo = '';
+  CLIENT.tasks.forEach(t => {
+    if (!t.serviceId) return;
+    const v = getVariant(t.serviceId, t.variantId);
+    if (!v) return;
+    if (v.unit === 'h') {
       let sum = 0;
       let usedCoef = null;
-      for (let i = 0; i < hours; i++) {
-        const h = CLIENT.startHour + i;
-        const m = multiplierFor(h, day);
-        sum += v.price * m;
-        if (m > 1) {
-          nightApplied = true;
-          if (!usedCoef) usedCoef = coefficientFor(h, day);
-        }
+      if (CLIENT.startHour === null) {
+        sum = v.price * t.manualHours;
+      } else {
+        let hOffset = 0;
+        CLIENT.tasks.forEach(tt => {
+          if (!tt.serviceId) return;
+          const vv = getVariant(tt.serviceId, tt.variantId);
+          if (!vv) return;
+          const th = calcTaskHours(tt);
+          if (tt === t) {
+            for (let i = 0; i < th; i++) {
+              const m = multiplierFor(CLIENT.startHour + hOffset + i, day);
+              sum += vv.price * m;
+              if (m > 1 && !usedCoef) usedCoef = coefficientFor(CLIENT.startHour + hOffset + i, day);
+            }
+          }
+          hOffset += th;
+        });
       }
-      base = sum;
+      base += sum;
       if (usedCoef) coefInfo = usedCoef.name + ' ×' + usedCoef.multiplier;
-    }
-  } else if (isUnknownVolumeMode()) {
-    base = DATA.min_order;
-    if (CLIENT.startHour !== null) {
-      let coefSum = 0;
-      for (let i = 0; i < hours; i++) {
-        const h = CLIENT.startHour + i;
-        const m = multiplierFor(h, day);
-        coefSum += (m - 1);
-      }
-      if (coefSum > 0) {
-        nightApplied = true;
-        coefAdd = DATA.min_order * (coefSum / hours);
-        const c = coefficientFor(CLIENT.startHour, day);
-        if (c) coefInfo = c.name + ' ×' + c.multiplier;
-      }
-    }
-  } else {
-    const vol = calcVolume();
-    base = vol * v.price;
-    if (CLIENT.startHour !== null) {
-      let coefSum = 0;
-      let usedCoef = null;
-      for (let i = 0; i < hours; i++) {
-        const h = CLIENT.startHour + i;
-        const m = multiplierFor(h, day);
-        coefSum += (m - 1);
-        if (m > 1 && !usedCoef) usedCoef = coefficientFor(h, day);
-      }
-      if (coefSum > 0) {
-        nightApplied = true;
-        coefAdd = base * (coefSum / hours);
-        if (usedCoef) coefInfo = usedCoef.name + ' ×' + usedCoef.multiplier;
+    } else if (isUnknownVolumeMode(t)) {
+      base += DATA.min_order;
+    } else {
+      const vol = calcVolume(t);
+      const tb = vol * v.price;
+      base += tb;
+      if (CLIENT.startHour !== null) {
+        let coefSum = 0;
+        const th = calcTaskHours(t);
+        for (let i = 0; i < th; i++) {
+          const h = CLIENT.startHour + i;
+          const m = multiplierFor(h, day);
+          coefSum += (m - 1);
+        }
+        if (coefSum > 0) coefAdd += tb * (coefSum / th);
       }
     }
-  }
+  });
   let subtotal = base + coefAdd;
   let minApplied = false;
   if (DATA.min_order > 0 && subtotal < DATA.min_order) {
@@ -1176,9 +1230,8 @@ function calcTotal() {
   }
   const fee = getCityFee(CLIENT.city);
   const total = Math.round(subtotal) + fee;
-  return {base, coef: coefAdd, total, hours, volume: calcVolume(), nightApplied, minApplied, fee, coefInfo};
+  return {base, coef: coefAdd, total, hours, minApplied, fee, coefInfo};
 }
-
 function findContiguousFree(slots, start, n) {
   if (start < 5 || start + n - 1 > 23) return false;
   for (let i = 0; i < n; i++) {
@@ -1186,7 +1239,6 @@ function findContiguousFree(slots, start, n) {
   }
   return true;
 }
-
 function formatPhone(raw) {
   let digits = (raw || '').replace(/\D/g, '');
   if (digits.length === 0) return '';
@@ -1205,7 +1257,6 @@ function onPhoneInput(el) {
   el.value = f;
   CLIENT.phone = f;
 }
-
 function compressImage(file, maxW, quality) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -1227,22 +1278,32 @@ function compressImage(file, maxW, quality) {
     reader.readAsDataURL(file);
   });
 }
-async function handlePhotos(fileList) {
+async function handlePhotos(taskIdx, fileList) {
   const maxTotal = 5;
   const files = Array.from(fileList || []);
+  const t = CLIENT.tasks[taskIdx];
   for (const f of files) {
-    if (CLIENT.photos.length >= maxTotal) { alert('Максимум 5 фото'); break; }
+    if (t.photos.length >= maxTotal) { alert('Максимум 5 фото'); break; }
     if (!f.type.startsWith('image/')) continue;
     try {
       const dataUrl = await compressImage(f, 1000, 0.7);
-      CLIENT.photos.push(dataUrl);
+      t.photos.push(dataUrl);
     } catch (e) { console.error(e); }
   }
   renderClient();
 }
-function removePhoto(idx) { CLIENT.photos.splice(idx, 1); renderClient(); }
-function triggerCamera() { const el = document.getElementById('cameraInput'); if (el) el.click(); }
-function triggerGallery() { const el = document.getElementById('galleryInput'); if (el) el.click(); }
+function removePhoto(taskIdx, idx) {
+  CLIENT.tasks[taskIdx].photos.splice(idx, 1);
+  renderClient();
+}
+function triggerCamera(taskIdx) {
+  const el = document.getElementById('cameraInput' + taskIdx);
+  if (el) el.click();
+}
+function triggerGallery(taskIdx) {
+  const el = document.getElementById('galleryInput' + taskIdx);
+  if (el) el.click();
+}
 function openLightbox(src) {
   const lb = document.createElement('div');
   lb.className = 'lightbox';
@@ -1252,24 +1313,75 @@ function openLightbox(src) {
   lb.appendChild(img);
   document.body.appendChild(lb);
 }
-
-function handleServiceChange(val) {
-  CLIENT.serviceId = val;
-  const s = getService(val);
-  if (s && s.variants.length) CLIENT.variantId = s.variants[0].id;
-  CLIENT.startHour = null;
-  CLIENT.selectedHours = [];
-  CLIENT.unknownVolume = false;
-  CLIENT.manualHours = 1;
-  CLIENT.photos = [];
+function addTask() {
+  CLIENT.tasks.push({
+    serviceId: '', variantId: '', area: 0, thickness: 0, qty: 1,
+    unknownVolume: false, manualHours: 1, taskDesc: '', photos: []
+  });
   renderClient();
 }
-function handleVariantChange(val) {
-  CLIENT.variantId = val;
+function removeTask(idx) {
+  if (CLIENT.tasks.length <= 1) return;
+  CLIENT.tasks.splice(idx, 1);
   CLIENT.startHour = null;
   CLIENT.selectedHours = [];
-  CLIENT.unknownVolume = false;
-  CLIENT.manualHours = 1;
+  renderClient();
+}
+function handleTaskService(taskIdx, val) {
+  const t = CLIENT.tasks[taskIdx];
+  t.serviceId = val;
+  const s = getService(val);
+  if (s && s.variants.length) t.variantId = s.variants[0].id;
+  t.unknownVolume = false;
+  t.manualHours = 1;
+  t.photos = [];
+  CLIENT.startHour = null;
+  CLIENT.selectedHours = [];
+  renderClient();
+}
+function handleTaskVariant(taskIdx, val) {
+  const t = CLIENT.tasks[taskIdx];
+  t.variantId = val;
+  t.unknownVolume = false;
+  t.manualHours = 1;
+  CLIENT.startHour = null;
+  CLIENT.selectedHours = [];
+  renderClient();
+}
+function handleTaskArea(taskIdx, val) {
+  CLIENT.tasks[taskIdx].area = parseFloat(val) || 0;
+  CLIENT.startHour = null;
+  renderClient();
+}
+function handleTaskThickness(taskIdx, val) {
+  CLIENT.tasks[taskIdx].thickness = parseFloat(val) || 0;
+  CLIENT.startHour = null;
+  renderClient();
+}
+function handleTaskQty(taskIdx, val) {
+  CLIENT.tasks[taskIdx].qty = parseFloat(val) || 1;
+  CLIENT.startHour = null;
+  renderClient();
+}
+function handleTaskUnknownVolume(taskIdx, checked) {
+  const t = CLIENT.tasks[taskIdx];
+  t.unknownVolume = checked;
+  t.manualHours = 1;
+  CLIENT.startHour = null;
+  CLIENT.selectedHours = [];
+  renderClient();
+}
+function handleTaskTaskDesc(taskIdx, val) {
+  CLIENT.tasks[taskIdx].taskDesc = val;
+}
+function handleTaskManualHours(taskIdx, delta) {
+  const t = CLIENT.tasks[taskIdx];
+  let nh = t.manualHours + delta;
+  if (nh < 1) nh = 1;
+  if (nh > 5) nh = 5;
+  t.manualHours = nh;
+  CLIENT.startHour = null;
+  CLIENT.selectedHours = [];
   renderClient();
 }
 function handleCityChange(val) {
@@ -1278,44 +1390,21 @@ function handleCityChange(val) {
   CLIENT.selectedHours = [];
   renderClient();
 }
-function handleAreaChange(val) { CLIENT.area = parseFloat(val) || 0; CLIENT.startHour = null; renderClient(); }
-function handleThicknessChange(val) { CLIENT.thickness = parseFloat(val) || 0; CLIENT.startHour = null; renderClient(); }
-function handleQtyChange(val) { CLIENT.qty = parseFloat(val) || 1; CLIENT.startHour = null; renderClient(); }
-function handleUnknownVolumeChange(checked) {
-  CLIENT.unknownVolume = checked;
-  CLIENT.startHour = null;
-  CLIENT.selectedHours = [];
-  CLIENT.manualHours = 1;
-  renderClient();
-}
 function handleDateChange(val) {
   CLIENT.date = val;
   CLIENT.startHour = null;
   CLIENT.selectedHours = [];
   renderClient();
 }
-function handleTaskDescChange(val) { CLIENT.taskDesc = val; }
 function handleNameChange(val) { CLIENT.name = val; }
 function handleAddressChange(val) { CLIENT.address = val; }
-
-function changeManualHours(delta) {
-  let maxH = 5;
-  let nh = CLIENT.manualHours + delta;
-  if (nh < 1) nh = 1;
-  if (nh > maxH) nh = maxH;
-  CLIENT.manualHours = nh;
-  CLIENT.startHour = null;
-  CLIENT.selectedHours = [];
-  renderClient();
-}
-
 function pickStartHour(h) {
   const slots = getDaySlots(CLIENT.date);
   if (slots[h].type !== 'free') return;
   const needed = calcHours();
   const travel = getTravelHours(CLIENT.city);
   if (!findContiguousFree(slots, h, needed + travel)) {
-    alert(`Недоступно ${needed} ч. работы + ${travel} ч. дороги подряд (итого ${needed + travel} ч.), выберите другой стартовый час`);
+    alert(`Недоступно ${needed} ч. работы + ${travel} ч. дороги подряд, выберите другой стартовый час`);
     return;
   }
   CLIENT.startHour = h;
@@ -1323,7 +1412,6 @@ function pickStartHour(h) {
   for (let i = 0; i < needed; i++) CLIENT.selectedHours.push(h + i);
   renderClient();
 }
-
 function renderSlotHtml(h, slots, selectedArr, day, options) {
   const st = slots[h];
   const selected = selectedArr.includes(h);
@@ -1333,6 +1421,15 @@ function renderSlotHtml(h, slots, selectedArr, day, options) {
   let badge = '';
   let onclick = '';
   if (options.mode === 'client') {
+    const needed = calcHours();
+    const travel = getTravelHours(CLIENT.city);
+    let isTravelSelected = false;
+    let isWorkSelected = selected;
+    if (CLIENT.startHour !== null) {
+      const travelStart = CLIENT.startHour + needed;
+      const travelEnd = travelStart + travel;
+      if (h >= travelStart && h < travelEnd) isTravelSelected = true;
+    }
     if (st.type === 'busy' || st.type === 'past') cls += ' busy';
     if (st.type === 'closed') {
       cls += ' closed';
@@ -1346,7 +1443,8 @@ function renderSlotHtml(h, slots, selectedArr, day, options) {
       sub = '🚗 Дорога #' + st.order.number;
     }
     if (st.type === 'past') cls += ' past';
-    if (selected) cls += ' selected';
+    if (isWorkSelected) cls += ' selected';
+    if (isTravelSelected) { cls += ' travel-selected'; sub = '🚗 Дорога'; }
     onclick = `pickStartHour(${h})`;
   } else {
     if (st.type === 'busy') {
@@ -1378,188 +1476,162 @@ function renderSlotHtml(h, slots, selectedArr, day, options) {
   }
   return `<div class="${cls}" onclick="${onclick}">${h}:00${badge}${sub ? '<div class="sub">' + escapeHtml(sub) + '</div>' : ''}</div>`;
 }
-
+function renderTaskCard(t, idx, avail, travelH) {
+  const isVolUnit = (() => {
+    const v = getVariant(t.serviceId, t.variantId);
+    return v && (v.unit === 'm3' || v.unit === 'm2');
+  })();
+  const service = getService(t.serviceId);
+  let html = `<div class="task-box">
+    <div class="task-head">
+      <h4>Задача ${idx + 1}</h4>
+      ${CLIENT.tasks.length > 1 ? `<button onclick="removeTask(${idx})">Удалить</button>` : ''}
+    </div>`;
+  html += '<div class="field"><label>Услуга</label><select onchange="handleTaskService(' + idx + ', this.value)">';
+  html += '<option value="">— выберите —</option>';
+  avail.forEach(s => {
+    html += `<option value="${s.id}" ${s.id === t.serviceId ? 'selected' : ''}>${escapeHtml(s.name)}</option>`;
+  });
+  html += '</select></div>';
+  if (service && service.variants.length > 1) {
+    html += '<div class="field"><label>Вариант</label><select onchange="handleTaskVariant(' + idx + ', this.value)">';
+    service.variants.forEach(vr => {
+      html += `<option value="${vr.id}" ${vr.id === t.variantId ? 'selected' : ''}>${escapeHtml(vr.name)} — ${vr.price} ${unitLabel(vr.unit)}</option>`;
+    });
+    html += '</select></div>';
+  }
+  const v = getVariant(t.serviceId, t.variantId);
+  if (v) {
+    if (isVolUnit) {
+      html += `<label class="toggle-label">
+        <input type="checkbox" ${t.unknownVolume ? 'checked' : ''} onchange="handleTaskUnknownVolume(${idx}, this.checked)">
+        <span>Не знаю точный объём</span>
+      </label>`;
+    }
+    if (isVolUnit && !t.unknownVolume) {
+      if (v.unit === 'm3') {
+        html += `<div class="field"><label>Площадь (м²)</label><input type="number" value="${t.area}" onchange="handleTaskArea(${idx}, this.value)"></div>`;
+        html += `<div class="field"><label>Толщина слоя (см)</label><input type="number" value="${t.thickness}" onchange="handleTaskThickness(${idx}, this.value)"></div>`;
+        html += `<div class="info-box">Объём: <b>${calcVolume(t).toFixed(2)} м³</b>, время: <b>${calcTaskHours(t)} ч.</b></div>`;
+      } else {
+        html += `<div class="field"><label>Площадь (м²)</label><input type="number" value="${t.area}" onchange="handleTaskArea(${idx}, this.value)"></div>`;
+        html += `<div class="info-box">Время: <b>${calcTaskHours(t)} ч.</b></div>`;
+      }
+    } else if (isVolUnit && t.unknownVolume) {
+      html += `<div class="field"><label>Время работы</label>
+        <div class="counter">
+          <button onclick="handleTaskManualHours(${idx}, -1)" ${t.manualHours <= 1 ? 'disabled' : ''}>−</button>
+          <div class="val">${t.manualHours} ч.</div>
+          <button onclick="handleTaskManualHours(${idx}, 1)" ${t.manualHours >= 5 ? 'disabled' : ''}>+</button>
+        </div>
+      </div>`;
+    } else if (isManualTaskMode(t)) {
+      if (v.unit === 'h') {
+        html += `<div class="field"><label>Опишите задачу</label><textarea onchange="handleTaskTaskDesc(${idx}, this.value)">${escapeHtml(t.taskDesc)}</textarea></div>`;
+        html += `<div class="field"><label>Часов (1–5)</label>
+          <div class="counter">
+            <button onclick="handleTaskManualHours(${idx}, -1)" ${t.manualHours <= 1 ? 'disabled' : ''}>−</button>
+            <div class="val">${t.manualHours} ч.</div>
+            <button onclick="handleTaskManualHours(${idx}, 1)" ${t.manualHours >= 5 ? 'disabled' : ''}>+</button>
+          </div>
+        </div>`;
+      } else {
+        html += `<div class="field"><label>Опишите задачу</label><textarea onchange="handleTaskTaskDesc(${idx}, this.value)">${escapeHtml(t.taskDesc)}</textarea></div>`;
+        html += `<div class="field"><label>Количество (шт.)</label><input type="number" value="${t.qty}" onchange="handleTaskQty(${idx}, this.value)"></div>`;
+      }
+    }
+    if (isCustomTask(t)) {
+      html += `<div class="field"><label>Фото (до 5)</label>
+        <div class="photo-btns">
+          <button type="button" onclick="triggerCamera(${idx})">📷 Фото</button>
+          <button type="button" onclick="triggerGallery(${idx})">🖼️ Галерея</button>
+        </div>
+        <input type="file" id="cameraInput${idx}" accept="image/*" capture="environment" class="hidden" onchange="handlePhotos(${idx}, this.files); this.value='';">
+        <input type="file" id="galleryInput${idx}" accept="image/*" multiple class="hidden" onchange="handlePhotos(${idx}, this.files); this.value='';">
+      </div>`;
+      if (t.photos.length > 0) {
+        html += '<div class="thumbs-grid">';
+        t.photos.forEach((p, pi) => {
+          html += `<div class="thumb"><img src="${p}" onclick="openLightbox(this.src)"><button class="del" onclick="removePhoto(${idx}, ${pi})">×</button></div>`;
+        });
+        html += '</div>';
+      }
+    }
+  }
+  html += '</div>';
+  return html;
+}
 function renderClient() {
   if (!DATA) return;
   if (SUCCESS_ORDER) { renderSuccessScreen(); return; }
   if (!CLIENT.city) CLIENT.city = DATA.cities[0]?.name || '';
   if (!CLIENT.date) CLIENT.date = tomorrowStr();
   const avail = getAvailableServices(CLIENT.city);
-  if (!avail.some(s => s.id === CLIENT.serviceId)) {
-    CLIENT.serviceId = avail[0]?.id || '';
-    CLIENT.variantId = getService(CLIENT.serviceId)?.variants[0]?.id || '';
-    CLIENT.startHour = null;
-    CLIENT.selectedHours = [];
-  }
-  if (!CLIENT.variantId) CLIENT.variantId = getService(CLIENT.serviceId)?.variants[0]?.id || '';
-
-  const v = getVariant(CLIENT.serviceId, CLIENT.variantId);
-  const service = getService(CLIENT.serviceId);
+  CLIENT.tasks.forEach(t => {
+    if (!t.serviceId) {
+      const first = avail[0];
+      if (first) {
+        t.serviceId = first.id;
+        t.variantId = first.variants[0]?.id || '';
+      }
+    }
+  });
   const day = CLIENT.date ? dayOfWeek(CLIENT.date) : 0;
   const travelH = getTravelHours(CLIENT.city);
-
   let html = '<h2 style="margin-bottom:14px;font-size:18px;">Оформление заказа</h2>';
-
-  html += '<div class="card"><h3><span class="step-num">1</span>Локация и услуга</h3>';
-  html += '<div class="field"><label>Населённый пункт</label><select id="selCity" onchange="handleCityChange(this.value)">';
+  html += '<div class="card"><h3><span class="step-num">1</span>Локация</h3>';
+  html += '<div class="field"><label>Населённый пункт</label><select onchange="handleCityChange(this.value)">';
   DATA.cities.forEach(c => {
     const label = c.fee > 0 ? `${c.name} (+${c.fee} ₽ выезд)` : c.name;
     html += `<option value="${escapeHtml(c.name)}" ${c.name === CLIENT.city ? 'selected' : ''}>${escapeHtml(label)}</option>`;
   });
-  html += '</select></div>';
-  html += '<div class="field"><label>Категория услуги</label><select id="selService" onchange="handleServiceChange(this.value)">';
-  avail.forEach(s => {
-    html += `<option value="${s.id}" ${s.id === CLIENT.serviceId ? 'selected' : ''}>${escapeHtml(s.name)}</option>`;
+  html += '</select></div></div>';
+  html += '<div class="card"><h3><span class="step-num">2</span>Задачи</h3>';
+  CLIENT.tasks.forEach((t, idx) => {
+    html += renderTaskCard(t, idx, avail, travelH);
   });
-  html += '</select></div>';
-  if (service && service.variants.length > 1) {
-    html += '<div class="field"><label>Вариант</label><select id="selVariant" onchange="handleVariantChange(this.value)">';
-    service.variants.forEach(vr => {
-      html += `<option value="${vr.id}" ${vr.id === CLIENT.variantId ? 'selected' : ''}>${escapeHtml(vr.name)} — ${vr.price} ${unitLabel(vr.unit)}</option>`;
-    });
-    html += '</select></div>';
-  } else if (service) {
-    const vr = service.variants[0];
-    let normText;
-    if (vr.unit === 'h') normText = 'макс. 5 ч.';
-    else if (vr.unit === 'sht') normText = 'ед./ч: ' + vr.norm;
-    else normText = 'норма ' + vr.norm + ' ед./ч';
-    html += `<div class="info-box">${escapeHtml(vr.name)} — <b>${vr.price} ${unitLabel(vr.unit)}</b>, ${normText}</div>`;
-  }
+  html += `<button class="btn btn-outline" style="width:100%;" onclick="addTask()">+ Добавить задачу</button>`;
+  const h = calcHours();
+  html += `<div class="info-box" style="background:var(--accent);color:#fff;margin-top:12px;"><b>Расчётное время: ${h} ч. (+${travelH} ч. на дорогу)</b></div>`;
   html += '</div>';
-
-  if (v) {
-    html += '<div class="card"><h3><span class="step-num">2</span>Параметры и объём</h3>';
-    const isVolUnit = v.unit === 'm3' || v.unit === 'm2';
-    const isManual = isManualTaskMode();
-
-    if (isVolUnit) {
-      html += `<label class="toggle-label">
-        <input type="checkbox" ${CLIENT.unknownVolume ? 'checked' : ''} onchange="handleUnknownVolumeChange(this.checked)">
-        <span>Не знаю точный объём (выбрать время вручную)</span>
-      </label>`;
-    }
-
-    if (isVolUnit && !CLIENT.unknownVolume) {
-      if (v.unit === 'm3') {
-        html += `<div class="field"><label>Площадь (м²)</label><input type="number" id="inpArea" value="${CLIENT.area}" onchange="handleAreaChange(this.value)"></div>`;
-        html += `<div class="field"><label>Толщина слоя (см)</label><input type="number" id="inpThick" value="${CLIENT.thickness}" onchange="handleThicknessChange(this.value)"></div>`;
-        html += `<div class="info-box">Объём: <b>${calcVolume().toFixed(2)} м³</b></div>`;
-      } else {
-        html += `<div class="field"><label>Площадь (м²)</label><input type="number" id="inpArea" value="${CLIENT.area}" onchange="handleAreaChange(this.value)"></div>`;
-      }
-    } else if (isVolUnit && CLIENT.unknownVolume) {
-      html += `<div class="info-box" style="background:var(--yellow);color:var(--yellow-text);border-color:var(--yellow);">Объём не указан — оценка на месте. Выберите примерное время работы (1–5 ч.)</div>`;
-      html += `<div class="field" style="margin-top:12px;"><label>Время работы</label>
-        <div class="counter">
-          <button onclick="changeManualHours(-1)" ${CLIENT.manualHours <= 1 ? 'disabled' : ''}>−</button>
-          <div class="val">${CLIENT.manualHours} ч.</div>
-          <button onclick="changeManualHours(1)" ${CLIENT.manualHours >= 5 ? 'disabled' : ''}>+</button>
-        </div>
-      </div>`;
-    } else if (isManual) {
-      if (v.unit === 'h') {
-        html += `<div class="field"><label>Опишите задачу</label><textarea id="taskDesc" placeholder="Например: распилить 2 кубометра дров..." onchange="handleTaskDescChange(this.value)">${escapeHtml(CLIENT.taskDesc)}</textarea></div>`;
-        html += `<div class="field"><label>Количество часов (от 1 до 5 ч.)</label>
-          <div class="counter">
-            <button onclick="changeManualHours(-1)" ${CLIENT.manualHours <= 1 ? 'disabled' : ''}>−</button>
-            <div class="val">${CLIENT.manualHours} ч.</div>
-            <button onclick="changeManualHours(1)" ${CLIENT.manualHours >= 5 ? 'disabled' : ''}>+</button>
-          </div>
-        </div>`;
-      } else {
-        html += `<div class="field"><label>Опишите задачу</label><textarea id="taskDesc" onchange="handleTaskDescChange(this.value)">${escapeHtml(CLIENT.taskDesc)}</textarea></div>`;
-        html += `<div class="field"><label>Количество (шт.)</label><input type="number" id="inpQty" value="${CLIENT.qty}" onchange="handleQtyChange(this.value)"></div>`;
-      }
-    }
-
-    if (isCustomTask()) {
-      html += `<div class="field" style="margin-top:8px;">
-        <label>Фото (до 5 шт.)</label>
-        <div class="photo-btns">
-          <button type="button" onclick="triggerCamera()">📷 Сделать фото</button>
-          <button type="button" onclick="triggerGallery()">🖼️ Из галереи</button>
-        </div>
-        <input type="file" id="cameraInput" accept="image/*" capture="environment" class="hidden" onchange="handlePhotos(this.files); this.value='';">
-        <input type="file" id="galleryInput" accept="image/*" multiple class="hidden" onchange="handlePhotos(this.files); this.value='';">
-      </div>`;
-      if (CLIENT.photos.length > 0) {
-        html += '<div class="thumbs-grid">';
-        CLIENT.photos.forEach((p, i) => {
-          html += `<div class="thumb"><img src="${p}" onclick="openLightbox(this.src)"><button class="del" onclick="removePhoto(${i})">×</button></div>`;
-        });
-        html += '</div>';
-      }
-    }
-
-    const h = calcHours();
-    let hoursLabel;
-    if (isVolUnit && !CLIENT.unknownVolume) hoursLabel = `Расчётное время работы: ${h} ч. (+${travelH} ч. на дорогу)`;
-    else if (isVolUnit && CLIENT.unknownVolume) hoursLabel = `Забронировано: ${h} ч. (+${travelH} ч. на дорогу)`;
-    else hoursLabel = `Выбрано: ${h} ч. (+${travelH} ч. на дорогу)`;
-    html += `<div class="info-box" style="background:var(--accent);color:#fff;margin-top:10px;"><b>${hoursLabel}</b></div>`;
-    html += '</div>';
-  }
-
   html += '<div class="card"><h3><span class="step-num">3</span>Дата и время</h3>';
-  html += `<div class="field"><label>Дата</label><input type="date" id="inpDate" value="${CLIENT.date}" onchange="handleDateChange(this.value)"></div>`;
+  html += `<div class="field"><label>Дата</label><input type="date" value="${CLIENT.date}" onchange="handleDateChange(this.value)"></div>`;
   const slots = getDaySlots(CLIENT.date);
   const neededHours = calcHours();
   html += '<div class="slots-grid">';
-  for (let h = 5; h <= 23; h++) {
-    html += renderSlotHtml(h, slots, CLIENT.selectedHours, day, {mode: 'client'});
+  for (let hh = 5; hh <= 23; hh++) {
+    html += renderSlotHtml(hh, slots, CLIENT.selectedHours, day, {mode: 'client'});
   }
   html += '</div>';
   if (CLIENT.startHour !== null) {
-    html += `<div class="info-box">Выбрано: <b>${CLIENT.startHour}:00 – ${CLIENT.startHour + neededHours}:00</b> (${neededHours} ч.), затем 🚗 дорога ${travelH} ч. (до ${Math.min(CLIENT.startHour + neededHours + travelH, 23)}:00)</div>`;
+    html += `<div class="info-box">Выбрано: <b>${CLIENT.startHour}:00 – ${CLIENT.startHour + neededHours}:00</b> (${neededHours} ч.), затем 🚗 дорога ${travelH} ч.</div>`;
   }
   html += '</div>';
-
   const calc = calcTotal();
-  html += '<div class="card"><h3><span class="step-num">4</span>Контакты и подтверждение</h3>';
-  html += `<div class="field"><label>Ваше имя *</label><input type="text" id="inpName" value="${escapeHtml(CLIENT.name)}" onchange="handleNameChange(this.value)"></div>`;
-  html += `<div class="field"><label>Телефон *</label><input type="tel" id="inpPhone" value="${escapeHtml(CLIENT.phone)}" oninput="onPhoneInput(this)" onchange="onPhoneInput(this)" placeholder="+7 (999) 000-00-00"></div>`;
-  html += `<div class="field"><label>Адрес</label><input type="text" id="inpAddr" value="${escapeHtml(CLIENT.address)}" onchange="handleAddressChange(this.value)"></div>`;
-
+  html += '<div class="card"><h3><span class="step-num">4</span>Контакты</h3>';
+  html += `<div class="field"><label>Имя *</label><input type="text" value="${escapeHtml(CLIENT.name)}" onchange="handleNameChange(this.value)"></div>`;
+  html += `<div class="field"><label>Телефон *</label><input type="tel" value="${escapeHtml(CLIENT.phone)}" oninput="onPhoneInput(this)" placeholder="+7 (999) 000-00-00"></div>`;
+  html += `<div class="field"><label>Адрес *</label><input type="text" value="${escapeHtml(CLIENT.address)}" onchange="handleAddressChange(this.value)"></div>`;
   html += '<div class="info-box">';
-  html += `<div class="info-row"><span>Услуга</span><span>${service ? escapeHtml(service.name) : ''} / ${v ? escapeHtml(v.name) : ''}</span></div>`;
-  if (v) {
-    if (isUnknownVolumeMode()) {
-      html += `<div class="info-row"><span>Объём</span><span>Не указан (оценка на месте)</span></div>`;
-    } else if (isManualTaskMode() && v.unit === 'h') {
-      if (CLIENT.taskDesc) html += `<div class="info-row"><span>Задача</span><span>${escapeHtml(CLIENT.taskDesc)}</span></div>`;
-    } else if (v.unit === 'm3') {
-      html += `<div class="info-row"><span>Параметры</span><span>${CLIENT.area}м² / ${CLIENT.thickness}см</span></div>`;
-    } else if (v.unit === 'm2') {
-      html += `<div class="info-row"><span>Площадь</span><span>${CLIENT.area} м²</span></div>`;
-    } else if (v.unit === 'sht') {
-      html += `<div class="info-row"><span>Количество</span><span>${CLIENT.qty} шт.</span></div>`;
-    }
-  }
-  html += `<div class="info-row"><span>Длительность</span><span>${calc.hours} ч. + ${travelH} ч. дорога</span></div>`;
-  if (!isUnknownVolumeMode()) {
-    html += `<div class="info-row"><span>Базовая стоимость</span><span>${Math.round(calc.base)} ₽</span></div>`;
-  } else {
-    html += `<div class="info-row"><span>Минимальная сумма заказа</span><span>${DATA.min_order} ₽</span></div>`;
-  }
-  if (calc.coef > 0) {
-    html += `<div class="info-row"><span>Наценка (${calc.coefInfo || 'коэффициент'})</span><span>+${Math.round(calc.coef)} ₽</span></div>`;
-  }
-  if (calc.minApplied && !isUnknownVolumeMode()) {
-    html += `<div class="info-row"><span>Применена минимальная сумма заказа: ${DATA.min_order} ₽</span><span></span></div>`;
+  CLIENT.tasks.forEach((t, idx) => {
+    if (!t.serviceId) return;
+    const v = getVariant(t.serviceId, t.variantId);
+    const s = getService(t.serviceId);
+    html += `<div class="info-row"><span>Задача ${idx + 1}</span><span>${s ? escapeHtml(s.name) : ''} / ${v ? escapeHtml(v.name) : ''}</span></div>`;
+  });
+  html += `<div class="info-row"><span>Время работы</span><span>${calc.hours} ч. + ${travelH} ч. дорога</span></div>`;
+  if (calc.minApplied) {
+    html += `<div class="info-row"><span>Применена минимальная сумма: ${DATA.min_order} ₽</span><span></span></div>`;
   }
   if (calc.fee > 0) {
     html += `<div class="info-row"><span>Выезд в ${escapeHtml(CLIENT.city)}</span><span>+${calc.fee} ₽</span></div>`;
   }
   html += `<div class="info-row total"><span>Итого</span><span>${calc.total} ₽</span></div>`;
   html += '</div>';
-
   html += '<button class="btn" style="width:100%;margin-top:12px;" onclick="submitOrder()">Оформить заявку</button>';
   html += '</div>';
-
   document.getElementById('clientView').innerHTML = html;
 }
-
 function renderSuccessScreen() {
   const o = SUCCESS_ORDER;
   if (!o) return;
@@ -1568,117 +1640,103 @@ function renderSuccessScreen() {
   let html = '<div class="success-card">';
   html += '<div class="success-icon">✅</div>';
   html += `<h2>Заявка #${o.number} принята!</h2>`;
-  html += '<div style="color:var(--text-muted);margin-bottom:14px;">Мы свяжемся с вами для подтверждения</div>';
+  html += '<div style="color:var(--text-muted);margin-bottom:14px;">Мы свяжемся с вами</div>';
   html += '<div class="success-details">';
-  html += `<div class="row-item"><span>Услуга</span><b>${escapeHtml(o.service_name)} / ${escapeHtml(o.variant_name)}</b></div>`;
+  const tasks = o.tasks || [];
+  tasks.forEach((t, i) => {
+    html += `<div class="row-item"><span>Задача ${i + 1}</span><b>${escapeHtml(t.service_name)} / ${escapeHtml(t.variant_name)}</b></div>`;
+  });
   html += `<div class="row-item"><span>Село</span><b>${escapeHtml(o.city)}</b></div>`;
   if (o.address) html += `<div class="row-item"><span>Адрес</span><b>${escapeHtml(o.address)}</b></div>`;
   html += `<div class="row-item"><span>Дата</span><b>${fmtDate(o.date)} (${dayNames[day]})</b></div>`;
-  html += `<div class="row-item"><span>Время визита</span><b>${o.start_hour}:00 – ${o.end_hour}:00</b></div>`;
-  html += `<div class="row-item"><span>Дорога</span><b>+${o.travel_hours || 1} ч. (до ${o.travel_end || (o.end_hour + (o.travel_hours || 1))}:00)</b></div>`;
-  if (o.task_desc) html += `<div class="row-item"><span>Задача</span><b>${escapeHtml(o.task_desc)}</b></div>`;
+  html += `<div class="row-item"><span>Время</span><b>${o.start_hour}:00 – ${o.end_hour}:00</b></div>`;
+  html += `<div class="row-item"><span>Дорога</span><b>+${o.travel_hours || 1} ч.</b></div>`;
   html += `<div class="row-item" style="border-top:1px solid var(--border);margin-top:8px;padding-top:10px;"><span>Итого</span><b style="color:var(--accent);font-size:17px;">${o.total} ₽</b></div>`;
   html += '</div>';
-  html += '<button class="btn" style="width:100%;margin-bottom:8px;" id="copyBtn" onclick="copyOrderToClipboard()">📋 Скопировать данные заявки</button>';
   html += '<button class="btn btn-outline" style="width:100%;" onclick="newOrder()">Оформить ещё один заказ</button>';
   html += '</div>';
   document.getElementById('clientView').innerHTML = html;
 }
-
-function copyOrderToClipboard() {
-  const o = SUCCESS_ORDER;
-  if (!o) return;
-  const day = dayOfWeek(o.date);
-  const dayNames = ['Воскресенье', 'Понедельник', 'Вторник', 'Среда', 'Четверг', 'Пятница', 'Суббота'];
-  const text = `Заявка #${o.number}\n` +
-    `Услуга: ${o.service_name} / ${o.variant_name}\n` +
-    `Село: ${o.city}\n` +
-    (o.address ? `Адрес: ${o.address}\n` : '') +
-    `Дата: ${fmtDate(o.date)} (${dayNames[day]})\n` +
-    `Время визита: ${o.start_hour}:00 – ${o.end_hour}:00\n` +
-    `Дорога: +${o.travel_hours || 1} ч.\n` +
-    (o.task_desc ? `Задача: ${o.task_desc}\n` : '') +
-    `Итого: ${o.total} ₽`;
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(text).then(() => {
-      const btn = document.getElementById('copyBtn');
-      if (btn) {
-        btn.textContent = '✅ Скопировано в буфер';
-        setTimeout(() => { if (btn) btn.textContent = '📋 Скопировать данные заявки'; }, 2000);
-      }
-    }).catch(() => { alert('Не удалось скопировать. Текст:\n\n' + text); });
-  } else {
-    alert('Текст заказа:\n\n' + text);
-  }
-}
-
 function newOrder() {
   SUCCESS_ORDER = null;
   CLIENT.startHour = null;
   CLIENT.selectedHours = [];
   CLIENT.name = ''; CLIENT.phone = ''; CLIENT.address = '';
-  CLIENT.taskDesc = ''; CLIENT.unknownVolume = false; CLIENT.manualHours = 1;
-  CLIENT.photos = [];
+  CLIENT.tasks = [
+    { serviceId: '', variantId: '', area: 0, thickness: 0, qty: 1,
+      unknownVolume: false, manualHours: 1, taskDesc: '', photos: [] }
+  ];
   renderClient();
 }
-
 async function submitOrder() {
-  if (!CLIENT.name || CLIENT.name.trim().length < 2) { alert('Введите имя (минимум 2 символа)'); return; }
-  if (phoneDigits(CLIENT.phone).length < 11) { alert('Введите полный номер телефона'); return; }
+  if (!CLIENT.name || CLIENT.name.trim().length < 2) { alert('Введите имя'); return; }
+  if (phoneDigits(CLIENT.phone).length < 11) { alert('Введите полный телефон'); return; }
+  if (!CLIENT.address || CLIENT.address.trim().length < 3) { alert('Введите адрес'); return; }
   if (CLIENT.startHour === null) { alert('Выберите время'); return; }
-  const v = getVariant(CLIENT.serviceId, CLIENT.variantId);
-  if (!v) return;
-  const isVolUnit = v.unit === 'm3' || v.unit === 'm2';
-  if (isVolUnit && !CLIENT.unknownVolume) {
-    if (calcVolume() <= 0) { alert('Укажите объём или включите «Не знаю точный объём»'); return; }
+  for (const t of CLIENT.tasks) {
+    const v = getVariant(t.serviceId, t.variantId);
+    if (!v) { alert('Выберите услугу во всех задачах'); return; }
+    const isVolUnit = v.unit === 'm3' || v.unit === 'm2';
+    if (isVolUnit && !t.unknownVolume && calcVolume(t) <= 0) {
+      alert('Укажите объём или включите «Не знаю точный объём»'); return;
+    }
+    if (isCustomTask(t) && (!t.taskDesc || !t.taskDesc.trim())) {
+      alert('Опишите задачу'); return;
+    }
   }
-  if (isCustomTask() && (!CLIENT.taskDesc || !CLIENT.taskDesc.trim())) {
-    alert('Опишите задачу'); return;
-  }
-  const service = getService(CLIENT.serviceId);
   const calc = calcTotal();
   const hours = calc.hours;
-
-  let detailsText;
-  if (isUnknownVolumeMode()) {
-    detailsText = `Объём не указан (оценка на месте, бронь ${hours} ч.) — ${calc.total} ₽`;
-  } else if (isManualTaskMode() && v.unit === 'h') {
-    detailsText = `${v.name}${CLIENT.taskDesc ? ' (' + CLIENT.taskDesc + ')' : ''} — ${hours} ч. — ${calc.total} ₽`;
-  } else if (v.unit === 'm3') {
-    detailsText = `${v.name} (${CLIENT.area}м²/${CLIENT.thickness}см) — ${calc.total} ₽`;
-  } else if (v.unit === 'm2') {
-    detailsText = `${v.name} (${CLIENT.area}м²) — ${calc.total} ₽`;
-  } else {
-    detailsText = `${v.name} (${CLIENT.qty} ед.) — ${calc.total} ₽`;
-  }
-  if (calc.fee > 0) detailsText += ` + выезд ${CLIENT.city} ${calc.fee} ₽`;
-
-  const status = isCustomTask() ? 'pending' : 'confirmed';
   const endHour = CLIENT.startHour + hours;
   const travelH = getTravelHours(CLIENT.city);
   const travelEnd = Math.min(endHour + travelH, 23);
-
+  const tasksPayload = CLIENT.tasks.map(t => {
+    const v = getVariant(t.serviceId, t.variantId);
+    const s = getService(t.serviceId);
+    let detailsText = `${v.name}`;
+    if (isUnknownVolumeMode(t)) detailsText = `Объём не указан (бронь ${t.manualHours} ч.)`;
+    else if (v.unit === 'm3') detailsText = `${v.name} (${t.area}м²/${t.thickness}см)`;
+    else if (v.unit === 'm2') detailsText = `${v.name} (${t.area}м²)`;
+    else if (v.unit === 'h') detailsText = `${v.name}${t.taskDesc ? ' (' + t.taskDesc + ')' : ''} — ${t.manualHours} ч.`;
+    else detailsText = `${v.name} (${t.qty} ед.)`;
+    return {
+      service_id: t.serviceId, variant_id: t.variantId,
+      service_name: s.name, variant_name: v.name,
+      params: {area: t.area, thickness: t.thickness, qty: t.qty},
+      volume: calcVolume(t), hours: calcTaskHours(t),
+      task_desc: t.taskDesc || '',
+      unknown_volume: isUnknownVolumeMode(t) || false,
+      photos: t.photos.slice(),
+      details: detailsText
+    };
+  });
+  const first = tasksPayload[0];
   const order = {
     city: CLIENT.city, city_fee: calc.fee,
-    service_id: CLIENT.serviceId, variant_id: CLIENT.variantId,
-    service_name: service.name, variant_name: v.name,
-    params: {area: CLIENT.area, thickness: CLIENT.thickness, qty: CLIENT.qty},
-    volume: calc.volume, hours: hours,
+    service_id: first.service_id, variant_id: first.variant_id,
+    service_name: first.service_name, variant_name: first.variant_name,
+    params: first.params, volume: first.volume, hours: hours,
     date: CLIENT.date, start_hour: CLIENT.startHour, end_hour: endHour,
     travel_hour: endHour < 23 ? endHour : null,
     travel_hours: travelH,
     travel_end: endHour < 23 ? travelEnd : null,
     name: CLIENT.name.trim(), phone: CLIENT.phone, address: CLIENT.address,
-    task_desc: CLIENT.taskDesc || '',
-    unknown_volume: isUnknownVolumeMode() || false,
-    photos: CLIENT.photos.slice(),
-    status: status,
-    total: calc.total, details: detailsText,
+    task_desc: first.task_desc,
+    unknown_volume: first.unknown_volume,
+    photos: first.photos,
+    status: tasksPayload.some(t => t.service_id === 'custom') ? 'pending' : 'confirmed',
+    total: calc.total,
+    details: tasksPayload.map((t, i) => `${i+1}) ${t.details}`).join('; '),
+    tasks: tasksPayload,
     created: new Date().toISOString()
   };
   try {
     const resp = await submitOrderApi(order);
-    if (resp.error) { alert('Ошибка: ' + resp.error); return; }
+    if (resp.error) {
+      alert('Ошибка: ' + resp.error);
+      await loadData();
+      renderClient();
+      return;
+    }
     order.id = resp.id;
     order.number = resp.number;
     DATA.orders.push(order);
@@ -1688,7 +1746,6 @@ async function submitOrder() {
     alert('Ошибка сети: ' + e.message);
   }
 }
-
 function renderAdmin() {
   if (!DATA) return;
   if (!ADMIN.scheduleDate) ADMIN.scheduleDate = tomorrowStr();
@@ -1698,7 +1755,7 @@ function renderAdmin() {
     const labels = {orders: 'Заявки', schedule: 'Расписание', services: 'Услуги', settings: 'Настройки'};
     html += `<button class="${ADMIN.tab === t ? 'active' : ''}" onclick="switchAdminTab('${t}')">${labels[t]}</button>`;
   });
-  html += `<button onclick="manualRefresh()" title="Обновить заявки" style="margin-left:auto;">🔄</button>`;
+  html += `<button onclick="manualRefresh()" style="margin-left:auto;">🔄</button>`;
   html += '</div>';
   if (ADMIN.tab === 'orders') html += renderAdminOrders();
   else if (ADMIN.tab === 'schedule') html += renderAdminSchedule();
@@ -1706,12 +1763,7 @@ function renderAdmin() {
   else if (ADMIN.tab === 'settings') html += renderAdminSettings();
   document.getElementById('adminView').innerHTML = html;
 }
-
-async function manualRefresh() {
-  await loadData();
-  renderAdmin();
-}
-
+async function manualRefresh() { await loadData(); renderAdmin(); }
 function startAdminPoll() {
   if (ADMIN.pollTimer) clearInterval(ADMIN.pollTimer);
   ADMIN.pollTimer = setInterval(async () => {
@@ -1719,16 +1771,11 @@ function startAdminPoll() {
     try {
       const oldCount = (DATA.orders || []).length;
       await loadData();
-      const newCount = (DATA.orders || []).length;
-      if (newCount !== oldCount) {
-        renderAdmin();
-      }
-    } catch (e) { /* ignore */ }
+      if ((DATA.orders || []).length !== oldCount) renderAdmin();
+    } catch (e) {}
   }, 10000);
 }
-
 function switchAdminTab(t) { ADMIN.tab = t; renderAdmin(); }
-
 function maxLink(phone) {
   let digits = phoneDigits(phone);
   if (digits.length === 11 && digits[0] === '8') digits = '7' + digits.slice(1);
@@ -1746,27 +1793,29 @@ function statusBadge(status) {
   if (status === 'rejected') return '<span class="status-badge status-rejected">Отклонена</span>';
   return '';
 }
-
 function renderAdminOrders() {
   let html = '';
   const orders = [...DATA.orders].sort((a, b) => b.id - a.id);
   if (!orders.length) return '<div class="card">Заявок пока нет</div>';
   orders.forEach(o => {
     const st = o.status || 'confirmed';
-    let extra = '';
-    if (o.unknown_volume) {
-      extra += `<div class="order-line" style="color:var(--yellow-text);background:var(--yellow);padding:6px 10px;border-radius:8px;margin-top:6px;font-size:13px;">⚠ Объём не указан — оценка на месте (бронь ${o.hours} ч.)</div>`;
-    }
-    if (o.task_desc) {
-      extra += `<div class="order-line" style="margin-top:6px;"><b>Задача:</b> ${escapeHtml(o.task_desc)}</div>`;
-    }
-    const feeLine = o.city_fee > 0 ? `<div class="order-line" style="color:var(--text-muted);font-size:13px;">Выезд: +${o.city_fee} ₽</div>` : '';
-    let photosHtml = '';
-    if (o.photos && o.photos.length > 0) {
-      photosHtml = '<div class="admin-photos">';
-      o.photos.forEach(p => {
-        photosHtml += `<div class="thumb"><img src="${p}" onclick="openLightbox(this.src)"></div>`;
+    let tasksHtml = '';
+    const tasks = o.tasks || [];
+    if (tasks.length > 1) {
+      tasksHtml = '<div style="margin:6px 0;">';
+      tasks.forEach((t, i) => {
+        tasksHtml += `<div class="order-line">${i+1}) ${escapeHtml(t.service_name)} — ${escapeHtml(t.details)}</div>`;
+        if (t.task_desc) tasksHtml += `<div class="order-line" style="font-size:12px;color:var(--text-muted);">✏️ ${escapeHtml(t.task_desc)}</div>`;
       });
+      tasksHtml += '</div>';
+    }
+    let photosHtml = '';
+    let allPhotos = [];
+    if (tasks.length) tasks.forEach(t => { if (t.photos) allPhotos.push(...t.photos); });
+    else if (o.photos) allPhotos = o.photos;
+    if (allPhotos.length) {
+      photosHtml = '<div class="admin-photos">';
+      allPhotos.forEach(p => { photosHtml += `<div class="thumb"><img src="${p}" onclick="openLightbox(this.src)"></div>`; });
       photosHtml += '</div>';
     }
     let actionsHtml = '<div class="order-actions">';
@@ -1782,11 +1831,9 @@ function renderAdminOrders() {
     let addressHtml = '';
     if (o.address) {
       addressHtml = `<div class="order-line">Адрес: <span style="color:var(--accent);">${escapeHtml(o.address)}</span></div>`;
-      if (mapUrl) {
-        addressHtml += `<div style="margin-top:6px;"><a class="maps" style="display:inline-flex;align-items:center;gap:4px;padding:7px 11px;border-radius:8px;text-decoration:none;font-weight:600;font-size:13px;color:#fff;background:#16A34A;" href="${mapUrl}" target="_blank" rel="noopener">📍 Google Карты</a></div>`;
-      }
+      if (mapUrl) addressHtml += `<div style="margin-top:6px;"><a href="${mapUrl}" target="_blank" style="display:inline-flex;padding:7px 11px;border-radius:8px;font-weight:600;font-size:13px;color:#fff;background:#16A34A;text-decoration:none;">📍 Google Карты</a></div>`;
     } else {
-      addressHtml = `<div class="order-line">Адрес: <span style="color:var(--text-muted);">—</span></div>`;
+      addressHtml = `<div class="order-line">Адрес: —</div>`;
     }
     const travelH = o.travel_hours || 1;
     html += `<div class="order-card">
@@ -1796,22 +1843,20 @@ function renderAdminOrders() {
       </div>
       <div class="order-line"><b>${escapeHtml(o.city)} | ${escapeHtml(o.service_name)}</b></div>
       <div class="order-line">${escapeHtml(o.details)}</div>
-      ${feeLine}
-      ${extra}
+      ${tasksHtml}
       ${photosHtml}
       <div class="order-line" style="margin-top:8px;">Клиент: <b>${escapeHtml(o.name)}</b></div>
       <div class="order-line">Телефон: <b>${escapeHtml(o.phone)}</b></div>
       ${addressHtml}
       <div class="contact-btns">
         <a class="call" href="tel:${escapeHtml(o.phone)}">📞 Позвонить</a>
-        <a class="max" href="${maxLink(o.phone)}" target="_blank" rel="noopener">💬 Написать в MAX</a>
+        <a class="max" href="${maxLink(o.phone)}" target="_blank">💬 MAX</a>
       </div>
       ${actionsHtml}
     </div>`;
   });
   return html;
 }
-
 async function confirmOrder(id) {
   const o = DATA.orders.find(x => x.id === id);
   if (!o) return;
@@ -1820,32 +1865,27 @@ async function confirmOrder(id) {
   renderAdmin();
 }
 async function rejectOrder(id) {
-  if (!confirm('Вы уверены, что хотите отклонить и удалить эту заявку? Выбранные часы снова станут свободными.')) return;
+  if (!confirm('Удалить заявку?')) return;
   DATA.orders = DATA.orders.filter(o => o.id !== id);
   await saveData();
   renderAdmin();
 }
-
 function renderAdminSchedule() {
-  let html = `<div class="card"><label>Дата</label><input type="date" value="${ADMIN.scheduleDate}" onchange="handleScheduleDateChange(this.value)"></div>`;
-  html += `<div class="card" style="background:var(--yellow);color:var(--yellow-text);border-color:var(--yellow);font-size:13px;">ℹ️ К каждой заявке добавляется время на дорогу согласно настройке села (🚗 жёлтые плитки).</div>`;
+  let html = `<div class="card"><label>Дата</label><input type="date" value="${ADMIN.scheduleDate}" onchange="ADMIN.scheduleDate=this.value;renderAdmin()"></div>`;
+  html += `<div class="card" style="background:var(--yellow);color:var(--yellow-text);font-size:13px;">ℹ️ 🚗 Жёлтые плитки — время на дорогу.</div>`;
   const day = dayOfWeek(ADMIN.scheduleDate);
   const slots = getDaySlots(ADMIN.scheduleDate);
   html += `<div class="card">
     <div class="city-head">
-      <h4>Общее расписание на ${fmtDate(ADMIN.scheduleDate)}</h4>
+      <h4>Расписание на ${fmtDate(ADMIN.scheduleDate)}</h4>
       <button class="btn btn-sm" onclick="openAll()">Открыть</button>
       <button class="btn btn-red btn-sm" onclick="closeAll()">Закрыть</button>
     </div>
     <div class="slots-grid">`;
-  for (let h = 5; h <= 23; h++) {
-    html += renderSlotHtml(h, slots, [], day, {mode: 'admin'});
-  }
+  for (let h = 5; h <= 23; h++) html += renderSlotHtml(h, slots, [], day, {mode: 'admin'});
   html += `</div></div>`;
   return html;
 }
-function handleScheduleDateChange(val) { ADMIN.scheduleDate = val; renderAdmin(); }
-
 async function toggleSlot(hour) {
   const dateKey = ADMIN.scheduleDate;
   if (!DATA.schedule) DATA.schedule = {};
@@ -1861,50 +1901,43 @@ async function toggleSlot(hour) {
   renderAdmin();
 }
 async function openAll() {
-  const dateKey = ADMIN.scheduleDate;
   if (!DATA.schedule) DATA.schedule = {};
-  DATA.schedule[dateKey] = {};
+  DATA.schedule[ADMIN.scheduleDate] = {};
   await saveData();
   renderAdmin();
 }
 async function closeAll() {
-  const dateKey = ADMIN.scheduleDate;
   if (!DATA.schedule) DATA.schedule = {};
-  DATA.schedule[dateKey] = {};
-  for (let h = 5; h <= 23; h++) DATA.schedule[dateKey][h] = 'closed';
+  DATA.schedule[ADMIN.scheduleDate] = {};
+  for (let h = 5; h <= 23; h++) DATA.schedule[ADMIN.scheduleDate][h] = 'closed';
   await saveData();
   renderAdmin();
 }
-
 function openSlotStatusMenu(hour) {
   const statuses = DATA.slot_statuses || [];
   let html = '<div class="modal-bg" onclick="closeModal(event)"><div class="modal" onclick="event.stopPropagation()">';
-  html += `<h3>Слот ${hour}:00 (${fmtDate(ADMIN.scheduleDate)})</h3>`;
-  html += '<div style="display:flex;flex-direction:column;gap:6px;margin-bottom:10px;">';
+  html += `<h3>Слот ${hour}:00</h3>`;
   statuses.forEach(s => {
-    html += `<button class="btn btn-outline" style="text-align:left;" onclick="applySlotStatus(${hour}, '${s.id}')">${escapeHtml(s.label)}</button>`;
+    html += `<button class="btn btn-outline" style="text-align:left;margin-bottom:6px;" onclick="applySlotStatus(${hour}, '${s.id}')">${escapeHtml(s.label)}</button>`;
   });
-  html += '</div>';
-  html += `<button class="btn btn-gray" style="width:100%;margin-bottom:8px;" onclick="removeSlotStatus(${hour})">Открыть слот (сделать свободным)</button>`;
+  html += `<button class="btn btn-gray" style="width:100%;margin-bottom:8px;" onclick="removeSlotStatus(${hour})">Открыть</button>`;
   html += `<button class="btn btn-outline" style="width:100%;" onclick="closeModal()">Отмена</button>`;
   html += '</div></div>';
   document.getElementById('modalRoot').innerHTML = html;
 }
 async function applySlotStatus(hour, statusId) {
-  const dateKey = ADMIN.scheduleDate;
   if (!DATA.schedule) DATA.schedule = {};
-  if (!DATA.schedule[dateKey]) DATA.schedule[dateKey] = {};
-  DATA.schedule[dateKey][hour] = 'closed';
-  DATA.schedule[dateKey][hour + '_status'] = statusId;
+  if (!DATA.schedule[ADMIN.scheduleDate]) DATA.schedule[ADMIN.scheduleDate] = {};
+  DATA.schedule[ADMIN.scheduleDate][hour] = 'closed';
+  DATA.schedule[ADMIN.scheduleDate][hour + '_status'] = statusId;
   await saveData();
   closeModal();
   renderAdmin();
 }
 async function removeSlotStatus(hour) {
-  const dateKey = ADMIN.scheduleDate;
-  if (DATA.schedule && DATA.schedule[dateKey]) {
-    delete DATA.schedule[dateKey][hour];
-    delete DATA.schedule[dateKey][hour + '_status'];
+  if (DATA.schedule && DATA.schedule[ADMIN.scheduleDate]) {
+    delete DATA.schedule[ADMIN.scheduleDate][hour];
+    delete DATA.schedule[ADMIN.scheduleDate][hour + '_status'];
   }
   await saveData();
   closeModal();
@@ -1914,7 +1947,6 @@ function closeModal(e) {
   if (e && e.target !== e.currentTarget) return;
   document.getElementById('modalRoot').innerHTML = '';
 }
-
 function openMoveOrder(orderId) {
   const o = DATA.orders.find(x => x.id === orderId);
   if (!o) return;
@@ -1931,33 +1963,27 @@ function renderMoveModal() {
   const travel = getTravelHours(MOVE_ORDER.city);
   let html = '<div class="modal-bg" onclick="closeModal(event)"><div class="modal" onclick="event.stopPropagation()">';
   html += `<h3>Перенос заявки #${o.number}</h3>`;
-  html += '<div class="field"><label>Новая дата</label>';
-  html += `<input type="date" value="${MOVE_ORDER.date}" onchange="handleMoveDateChange(this.value)"></div>`;
-  html += '<div class="field"><label>Город</label><select onchange="handleMoveCityChange(this.value)">';
+  html += `<div class="field"><label>Дата</label><input type="date" value="${MOVE_ORDER.date}" onchange="MOVE_ORDER.date=this.value;MOVE_ORDER.startHour=null;renderMoveModal()"></div>`;
+  html += '<div class="field"><label>Город</label><select onchange="MOVE_ORDER.city=this.value;MOVE_ORDER.startHour=null;renderMoveModal()">';
   DATA.cities.forEach(c => {
     html += `<option value="${escapeHtml(c.name)}" ${c.name === MOVE_ORDER.city ? 'selected' : ''}>${escapeHtml(c.name)}</option>`;
   });
   html += '</select></div>';
-  html += '<div class="field"><label>Новый стартовый час (нужно ' + needed + ' ч. + 🚗 ' + travel + ' ч. дороги)</label>';
-  html += '<div class="slots-grid">';
+  html += `<div class="field"><label>Новый стартовый час (${needed} ч. + 🚗 ${travel} ч.)</label><div class="slots-grid">`;
   for (let h = 5; h <= 23; h++) {
     const st = slots[h];
-    let effectivelyFree = st.type === 'free';
-    if ((st.type === 'busy' || st.type === 'travel') && st.order.id === o.id) effectivelyFree = true;
-    if (effectivelyFree && findContiguousFreeExcluding(slots, h, needed + travel, o.id)) {
-      const selected = MOVE_ORDER.startHour === h;
-      const coef = coefficientFor(h, day);
-      const badge = coef ? `<span class="badge badge-${coef.color}">×${coef.multiplier}</span>` : '';
-      html += `<div class="slot ${selected ? 'selected' : ''}" onclick="pickMoveHour(${h})">${h}:00${badge}</div>`;
+    let eff = st.type === 'free';
+    if ((st.type === 'busy' || st.type === 'travel') && st.order.id === o.id) eff = true;
+    if (eff && findContiguousFreeExcluding(slots, h, needed + travel, o.id)) {
+      const sel = MOVE_ORDER.startHour === h;
+      html += `<div class="slot ${sel ? 'selected' : ''}" onclick="MOVE_ORDER.startHour=${h};renderMoveModal()">${h}:00</div>`;
     } else {
       html += `<div class="slot busy">${h}:00</div>`;
     }
   }
   html += '</div></div>';
-  html += '<div style="display:flex;gap:8px;margin-top:12px;">';
-  html += `<button class="btn" style="flex:1;" onclick="saveMove()" ${MOVE_ORDER.startHour === null ? 'disabled' : ''}>Сохранить перенос</button>`;
-  html += `<button class="btn btn-outline" style="flex:1;" onclick="closeModal()">Отмена</button>`;
-  html += '</div></div></div>';
+  html += `<div style="display:flex;gap:8px;margin-top:12px;"><button class="btn" style="flex:1;" onclick="saveMove()" ${MOVE_ORDER.startHour === null ? 'disabled' : ''}>Сохранить</button><button class="btn btn-outline" style="flex:1;" onclick="closeModal()">Отмена</button></div>`;
+  html += '</div></div>';
   document.getElementById('modalRoot').innerHTML = html;
 }
 function findContiguousFreeExcluding(slots, start, n, excludeOrderId) {
@@ -1969,100 +1995,28 @@ function findContiguousFreeExcluding(slots, start, n, excludeOrderId) {
   }
   return true;
 }
-function handleMoveDateChange(val) { MOVE_ORDER.date = val; MOVE_ORDER.startHour = null; renderMoveModal(); }
-function handleMoveCityChange(val) { MOVE_ORDER.city = val; MOVE_ORDER.startHour = null; renderMoveModal(); }
-function pickMoveHour(h) { MOVE_ORDER.startHour = h; renderMoveModal(); }
-
 async function saveMove() {
   if (!MOVE_ORDER || MOVE_ORDER.startHour === null) return;
   const o = DATA.orders.find(x => x.id === MOVE_ORDER.orderId);
   if (!o) return;
-  const day = dayOfWeek(MOVE_ORDER.date);
-  const hours = o.hours;
-  let coefSum = 0;
-  let coefInfo = '';
-  let usedCoef = null;
-  for (let i = 0; i < hours; i++) {
-    const h = MOVE_ORDER.startHour + i;
-    const m = multiplierFor(h, day);
-    coefSum += (m - 1);
-    if (m > 1 && !usedCoef) usedCoef = coefficientFor(h, day);
-  }
-  if (usedCoef) coefInfo = usedCoef.name + ' ×' + usedCoef.multiplier;
-  const v = getVariant(o.service_id, o.variant_id);
-  let base = 0;
-  if (v) {
-    if (v.unit === 'h') {
-      let sum = 0;
-      for (let i = 0; i < hours; i++) {
-        const h = MOVE_ORDER.startHour + i;
-        sum += v.price * multiplierFor(h, day);
-      }
-      base = sum;
-    } else if (o.unknown_volume) {
-      base = DATA.min_order;
-    } else if (v.unit === 'm3' || v.unit === 'm2') {
-      base = (o.volume || 0) * v.price;
-    } else {
-      base = (o.params && o.params.qty ? o.params.qty : 1) * v.price;
-    }
-  }
-  let coefAdd = 0;
-  if (v && v.unit !== 'h' && coefSum > 0) {
-    coefAdd = base * (coefSum / hours);
-  }
-  let subtotal = base + coefAdd;
-  if (DATA.min_order > 0 && subtotal < DATA.min_order) subtotal = DATA.min_order;
-  const cityFee = getCityFee(MOVE_ORDER.city);
-  const newTotal = Math.round(subtotal) + cityFee;
-  const travelH = getTravelHours(MOVE_ORDER.city);
   o.date = MOVE_ORDER.date;
   o.city = MOVE_ORDER.city;
-  o.city_fee = cityFee;
   o.start_hour = MOVE_ORDER.startHour;
-  o.end_hour = MOVE_ORDER.startHour + hours;
-  o.travel_hour = (o.end_hour < 23) ? o.end_hour : null;
-  o.travel_hours = travelH;
-  o.travel_end = (o.end_hour < 23) ? Math.min(o.end_hour + travelH, 23) : null;
-  o.total = newTotal;
-  let detailsText;
-  if (o.unknown_volume) {
-    detailsText = `Объём не указан (оценка на месте, бронь ${hours} ч.) — ${newTotal} ₽`;
-  } else if (v && v.unit === 'h') {
-    detailsText = `${o.variant_name}${o.task_desc ? ' (' + o.task_desc + ')' : ''} — ${hours} ч. — ${newTotal} ₽`;
-  } else if (v && v.unit === 'm3') {
-    detailsText = `${o.variant_name} (${o.params.area}м²/${o.params.thickness}см) — ${newTotal} ₽`;
-  } else if (v && v.unit === 'm2') {
-    detailsText = `${o.variant_name} (${o.params.area}м²) — ${newTotal} ₽`;
-  } else {
-    detailsText = `${o.variant_name} (${o.params.qty} ед.) — ${newTotal} ₽`;
-  }
-  if (cityFee > 0) detailsText += ` + выезд ${o.city} ${cityFee} ₽`;
-  o.details = detailsText;
+  o.end_hour = MOVE_ORDER.startHour + o.hours;
+  o.travel_hours = getTravelHours(MOVE_ORDER.city);
+  o.travel_end = Math.min(o.end_hour + o.travel_hours, 23);
   await saveData();
   MOVE_ORDER = null;
   closeModal();
   renderAdmin();
 }
-
-function handleServiceNewName(val) { ADMIN.serviceNewName = val; }
 function renderAdminServices() {
-  let html = `<div class="card">
-    <h4 style="margin-bottom:10px;">Новая услуга</h4>
-    <div class="row">
-      <input type="text" id="newServiceName" placeholder="Название" value="${escapeHtml(ADMIN.serviceNewName)}" onchange="handleServiceNewName(this.value)">
-      <button class="btn" onclick="addService()">+</button>
-    </div>
+  let html = `<div class="card"><h4>Новая услуга</h4>
+    <div class="row"><input type="text" id="newServiceName" placeholder="Название"><button class="btn" onclick="addService()">+</button></div>
   </div>`;
   DATA.services.forEach((s, si) => {
     html += `<div class="service-card">
-      <div class="service-head">
-        <h4>${escapeHtml(s.name)}</h4>
-        <button class="btn btn-red btn-sm" onclick="deleteService(${si})">Удалить</button>
-      </div>
-      <div style="display:grid;grid-template-columns:1fr 80px 70px 70px 30px;gap:6px;margin-bottom:6px;font-size:11px;color:var(--text-muted);font-weight:600;">
-        <span>Вариант</span><span>Ед.</span><span>Цена</span><span>Норма</span><span></span>
-      </div>`;
+      <div class="service-head"><h4>${escapeHtml(s.name)}</h4><button class="btn btn-red btn-sm" onclick="deleteService(${si})">Удалить</button></div>`;
     s.variants.forEach((v, vi) => {
       html += `<div class="variant-row">
         <input type="text" value="${escapeHtml(v.name)}" onchange="updateVariant(${si},${vi},'name',this.value)">
@@ -2077,20 +2031,15 @@ function renderAdminServices() {
         <button class="del-btn" onclick="deleteVariant(${si},${vi})">×</button>
       </div>`;
     });
-    html += `<button class="btn btn-sm" onclick="addVariant(${si})">+ Вариант</button>
-    </div>`;
+    html += `<button class="btn btn-sm" onclick="addVariant(${si})">+ Вариант</button></div>`;
   });
   return html;
 }
-
 async function addService() {
-  const name = (ADMIN.serviceNewName || '').trim();
+  const el = document.getElementById('newServiceName');
+  const name = (el ? el.value : '').trim();
   if (!name) return;
-  DATA.services.push({
-    id: 's' + Date.now(), name: name,
-    variants: [{id: 'v' + Date.now(), name: 'Базовый', unit: 'h', price: 500, norm: 8}]
-  });
-  ADMIN.serviceNewName = '';
+  DATA.services.push({ id: 's' + Date.now(), name: name, variants: [{id: 'v' + Date.now(), name: 'Базовый', unit: 'h', price: 500, norm: 8}] });
   await saveData();
   renderAdmin();
 }
@@ -2098,9 +2047,7 @@ async function deleteService(si) {
   if (!confirm('Удалить услугу?')) return;
   const id = DATA.services[si].id;
   DATA.services.splice(si, 1);
-  DATA.cities.forEach(c => {
-    if (c.service_ids) c.service_ids = c.service_ids.filter(x => x !== id);
-  });
+  DATA.cities.forEach(c => { if (c.service_ids) c.service_ids = c.service_ids.filter(x => x !== id); });
   await saveData();
   renderAdmin();
 }
@@ -2120,179 +2067,35 @@ async function deleteVariant(si, vi) {
   await saveData();
   renderAdmin();
 }
-
 function renderAdminSettings() {
   let html = '';
-  html += `<div class="card">
-    <h4 style="margin-bottom:10px;">Минимальная сумма заказа</h4>
-    <div class="field"><label>Сумма (₽), 0 — отключить</label>
-    <input type="number" value="${DATA.min_order}" onchange="handleMinOrderChange(this.value)"></div>
+  html += `<div class="card"><h4>Минимальная сумма</h4>
+    <div class="field"><input type="number" value="${DATA.min_order}" onchange="DATA.min_order=parseFloat(this.value)||0;saveData()"></div>
   </div>`;
-
-  html += `<div class="card">
-    <h4 style="margin-bottom:10px;">Города, выезд и часы дороги</h4>
+  html += `<div class="card"><h4>Города, выезд и часы дороги</h4>
     <div class="row" style="margin-bottom:10px;">
       <input type="text" id="newCityName" placeholder="Название">
       <input type="number" id="newCityFee" placeholder="Выезд ₽" value="0" style="max-width:100px;flex:0 0 100px;">
       <button class="btn" onclick="addCity()">+</button>
     </div>`;
   DATA.cities.forEach((c, i) => {
-    const ids = c.service_ids || [];
-    const label = ids.length ? `${ids.length} услуг` : 'все услуги';
     html += `<div class="city-chip">
       <span class="city-name">${escapeHtml(c.name)}</span>
-      <input type="number" class="fee-input" value="${c.fee}" onchange="updateCityFee(${i}, this.value)" title="Стоимость выезда, ₽">
+      <input type="number" class="fee-input" value="${c.fee}" onchange="DATA.cities[${i}].fee=parseFloat(this.value)||0;saveData()">
       <span class="fee-suffix">₽</span>
-      <input type="number" class="fee-input" value="${c.travel_hours || 1}" min="1" max="10" onchange="updateCityTravel(${i}, this.value)" title="Часов на дорогу">
+      <input type="number" class="fee-input" value="${c.travel_hours || 1}" min="1" onchange="DATA.cities[${i}].travel_hours=Math.max(1,parseInt(this.value)||1);saveData()">
       <span class="fee-suffix">ч.🚗</span>
-      <button class="svc-btn" onclick="openCityServicesModal(${i})">🛠 ${label}</button>
-      <button class="copy-btn" onclick="copyCityServices(${i})">📋</button>
-      <button onclick="deleteCity(${i})">×</button>
+      <button onclick="DATA.cities.splice(${i},1);saveData();renderAdmin()">×</button>
     </div>`;
   });
   html += '</div>';
-
-  html += `<div class="card">
-    <h4 style="margin-bottom:10px;">Уведомления в MAX</h4>
-    <div class="field"><label>Токен бота MAX</label>
-      <input type="text" id="inpMaxToken" value="${escapeHtml(DATA.maxToken || '')}" onchange="handleMaxTokenChange(this.value)" placeholder="Например: 1234:ABCDEF...">
-    </div>
-    <div class="field"><label>Ваш ID чата (user_id / chat_id)</label>
-      <input type="text" id="inpMaxChatId" value="${escapeHtml(DATA.maxChatId || '')}" onchange="handleMaxChatIdChange(this.value)" placeholder="Например: 123456789">
-    </div>
-    <button class="btn btn-sm" style="width:100%;" onclick="testMaxNotification()">📤 Отправить тестовое сообщение</button>
-    <div style="font-size:12px;color:var(--text-muted);margin-top:8px;">Уведомления приходят при каждой новой заявке от клиента.</div>
-  </div>`;
-
-  html += `<div class="card">
-    <h4 style="margin-bottom:10px;">Коэффициенты (правила)</h4>`;
-  (DATA.coefficients || []).forEach((c, ci) => {
-    html += renderCoefCard(c, ci);
-  });
-  html += `<button class="btn" style="width:100%;" onclick="addCoefficient()">+ Добавить коэффициент</button>
-  </div>`;
-
-  html += `<div class="card">
-    <h4 style="margin-bottom:10px;">Статусы закрытых слотов (подписи для клиента)</h4>`;
-  (DATA.slot_statuses || []).forEach((s, si) => {
-    html += `<div class="status-card">
-      <div class="head">
-        <input type="text" value="${escapeHtml(s.label)}" onchange="updateStatusLabel(${si}, this.value)">
-        <button onclick="deleteStatus(${si})">×</button>
-      </div>
-      <div class="color-pick">`;
-    ['red', 'gray', 'blue', 'orange'].forEach(col => {
-      html += `<button class="c-${col} ${s.color === col ? 'active' : ''}" onclick="updateStatusColor(${si}, '${col}')"></button>`;
-    });
-    html += `</div>
-    </div>`;
-  });
-  html += `<button class="btn" style="width:100%;" onclick="addStatus()">+ Добавить статус</button>
-  </div>`;
-
-  html += `<div class="card">
-    <h4 style="margin-bottom:10px;">Постоянный график занятости (по дням недели)</h4>
-    <label>Выберите день недели</label>
-    <div class="day-picker">`;
-  const dayNames = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'];
-  const dayOrder = [1, 2, 3, 4, 5, 6, 0];
-  dayOrder.forEach((dn, idx) => {
-    html += `<button class="${ADMIN.weeklyDay === dn ? 'active' : ''}" onclick="selectWeeklyDay(${dn})">${dayNames[idx]}</button>`;
-  });
-  html += `</div>`;
-  html += `<div class="slots-grid">`;
-  const wkKey = 'd' + ADMIN.weeklyDay;
-  const wk = DATA.weekly_schedule[wkKey] || {};
-  const statuses = DATA.slot_statuses || [];
-  for (let h = 5; h <= 23; h++) {
-    const cur = wk[h];
-    const st = cur ? statuses.find(s => s.id === cur) : null;
-    let cls = 'slot';
-    if (cur) {
-      cls += ' closed';
-      if (st) {
-        const colorMap = {red: 'red', gray: 'gray', blue: 'blue', orange: 'orange'};
-        cls += ' slot-closed-' + (colorMap[st.color] || 'red');
-      }
-    }
-    html += `<div class="${cls}" onclick="toggleWeeklyHour(${h})">${h}:00${st ? '<div class="sub">' + escapeHtml(st.label) + '</div>' : ''}</div>`;
-  }
-  html += `</div>`;
-  html += `<button class="btn btn-sm" style="margin-top:10px;" onclick="clearWeeklyDay()">Очистить этот день</button>`;
-  html += `</div>`;
-
-  html += `<div class="card">
-    <button class="btn btn-red" style="width:100%;" onclick="resetData()">Сбросить данные к исходным</button>
+  html += `<div class="card"><h4>Уведомления MAX</h4>
+    <div class="field"><label>Токен</label><input type="text" value="${escapeHtml(DATA.maxToken || '')}" onchange="DATA.maxToken=this.value;saveData()"></div>
+    <div class="field"><label>Chat ID</label><input type="text" value="${escapeHtml(DATA.maxChatId || '')}" onchange="DATA.maxChatId=this.value;saveData()"></div>
+    <button class="btn btn-sm" style="width:100%;" onclick="testMaxNotification()">📤 Тест</button>
   </div>`;
   return html;
 }
-
-function renderCoefCard(c, ci) {
-  let html = `<div class="coef-card">
-    <div class="head">
-      <input class="name" type="text" value="${escapeHtml(c.name)}" placeholder="Название" onchange="updateCoefField(${ci}, 'name', this.value)">
-      <input class="mult" type="number" step="0.1" value="${c.multiplier}" onchange="updateCoefField(${ci}, 'multiplier', parseFloat(this.value) || 1)">
-      <button onclick="deleteCoefficient(${ci})">×</button>
-    </div>
-    <div class="sub-label">Цвет бейджа</div>
-    <div class="color-pick">`;
-  ['yellow', 'orange', 'purple', 'red'].forEach(col => {
-    html += `<button class="c-${col} ${c.color === col ? 'active' : ''}" onclick="updateCoefColor(${ci}, '${col}')"></button>`;
-  });
-  html += `</div>
-    <div class="sub-label">Часы действия</div>
-    <div class="hours-grid">`;
-  const hours = c.hours || [];
-  for (let h = 5; h <= 23; h++) {
-    const active = hours.includes(h);
-    html += `<div class="hour-btn ${active ? 'active' : ''}" onclick="toggleCoefHour(${ci}, ${h})">${h}:00</div>`;
-  }
-  html += `</div>
-    <div class="sub-label">Дни недели</div>
-    <div class="day-picker">`;
-  const dayNamesShort = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'];
-  const dayOrder = [1, 2, 3, 4, 5, 6, 0];
-  dayOrder.forEach((dn, idx) => {
-    const active = (c.days || []).includes(dn);
-    html += `<button class="${active ? 'active' : ''}" onclick="toggleCoefDay(${ci}, ${dn})">${dayNamesShort[idx]}</button>`;
-  });
-  html += `</div></div>`;
-  return html;
-}
-
-async function handleMinOrderChange(val) {
-  DATA.min_order = parseFloat(val) || 0;
-  await saveData();
-  renderAdmin();
-}
-async function handleMaxTokenChange(val) {
-  DATA.maxToken = val;
-  await saveData();
-}
-async function handleMaxChatIdChange(val) {
-  DATA.maxChatId = val;
-  await saveData();
-}
-async function testMaxNotification() {
-  const tokenEl = document.getElementById('inpMaxToken');
-  const chatEl = document.getElementById('inpMaxChatId');
-  const token = (tokenEl ? tokenEl.value : DATA.maxToken || '').trim();
-  const chatId = (chatEl ? chatEl.value : DATA.maxChatId || '').trim();
-  if (!token || !chatId) { alert('Заполните токен и ID чата'); return; }
-  try {
-    const res = await fetch('/api/test-max', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json', 'X-Admin-Token': ADMIN_TOKEN},
-      body: JSON.stringify({token: token, chatId: chatId})
-    });
-    const j = await res.json();
-    if (j.ok) alert('✅ Тестовое сообщение отправлено');
-    else alert('❌ Ошибка: ' + (j.error || 'неизвестно'));
-  } catch (e) {
-    alert('❌ Ошибка сети: ' + e.message);
-  }
-}
-
 async function addCity() {
   const nameEl = document.getElementById('newCityName');
   const feeEl = document.getElementById('newCityFee');
@@ -2304,239 +2107,15 @@ async function addCity() {
   await saveData();
   renderAdmin();
 }
-async function updateCityFee(i, val) {
-  DATA.cities[i].fee = parseFloat(val) || 0;
-  await saveData();
-  renderAdmin();
-}
-async function updateCityTravel(i, val) {
-  DATA.cities[i].travel_hours = Math.max(1, parseInt(val) || 1);
-  await saveData();
-  renderAdmin();
-}
-async function deleteCity(i) {
-  if (DATA.cities.length <= 1) return;
-  DATA.cities.splice(i, 1);
-  await saveData();
-  renderAdmin();
-}
-
-function openCityServicesModal(ci) {
-  const city = DATA.cities[ci];
-  if (!city) return;
-  const selected = new Set(city.service_ids || []);
-  let html = '<div class="modal-bg" onclick="closeModal(event)"><div class="modal" onclick="event.stopPropagation()">';
-  html += `<h3>Услуги для «${escapeHtml(city.name)}»</h3>`;
-  html += '<div style="font-size:12px;color:var(--text-muted);margin-bottom:8px;">Если ничего не выбрано — доступны все услуги.</div>';
-
-  if (ADMIN.copyBuffer) {
-    html += `<button class="btn btn-sm" style="width:100%;margin-bottom:10px;" onclick="pasteCityServices(${ci})">📋 Вставить набор: ${escapeHtml(ADMIN.copyBuffer.fromName)}</button>`;
-  }
-
-  html += '<div style="display:flex;flex-direction:column;gap:6px;margin-bottom:12px;">';
-  DATA.services.forEach(s => {
-    const checked = selected.has(s.id);
-    html += `<label class="toggle-label" style="margin-bottom:0;">
-      <input type="checkbox" ${checked ? 'checked' : ''} onchange="toggleCityService(${ci}, '${s.id}', this.checked)">
-      <span>${escapeHtml(s.name)}</span>
-    </label>`;
+async function testMaxNotification() {
+  const res = await fetch('/api/test-max', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json', 'X-Admin-Token': ADMIN_TOKEN},
+    body: JSON.stringify({token: DATA.maxToken, chatId: DATA.maxChatId})
   });
-  html += '</div>';
-  html += `<button class="btn" style="width:100%;" onclick="closeModal()">Готово</button>`;
-  html += '</div></div>';
-  document.getElementById('modalRoot').innerHTML = html;
+  const j = await res.json();
+  alert(j.ok ? '✅ Отправлено' : '❌ Ошибка: ' + (j.error || 'неизвестно'));
 }
-async function toggleCityService(ci, serviceId, checked) {
-  const city = DATA.cities[ci];
-  if (!city.service_ids) city.service_ids = [];
-  const idx = city.service_ids.indexOf(serviceId);
-  if (checked && idx < 0) city.service_ids.push(serviceId);
-  if (!checked && idx >= 0) city.service_ids.splice(idx, 1);
-  await saveData();
-  openCityServicesModal(ci);
-}
-function copyCityServices(ci) {
-  const city = DATA.cities[ci];
-  if (!city) return;
-  ADMIN.copyBuffer = {
-    fromName: city.name,
-    service_ids: (city.service_ids || []).slice()
-  };
-  alert(`Набор услуг из «${city.name}» скопирован. Откройте другой город → «🛠» и нажмите «Вставить набор».`);
-}
-async function pasteCityServices(ci) {
-  const city = DATA.cities[ci];
-  if (!city || !ADMIN.copyBuffer) return;
-  city.service_ids = ADMIN.copyBuffer.service_ids.slice();
-  await saveData();
-  openCityServicesModal(ci);
-}
-
-async function addCoefficient() {
-  if (!DATA.coefficients) DATA.coefficients = [];
-  DATA.coefficients.push({
-    id: 'c' + Date.now(),
-    name: 'Новый тариф',
-    multiplier: 1.5,
-    color: 'yellow',
-    hours: [5, 6, 20, 21, 22, 23],
-    days: [0, 1, 2, 3, 4, 5, 6]
-  });
-  await saveData();
-  renderAdmin();
-}
-async function updateCoefField(ci, field, val) {
-  DATA.coefficients[ci][field] = val;
-  await saveData();
-  renderAdmin();
-}
-async function updateCoefColor(ci, color) {
-  DATA.coefficients[ci].color = color;
-  await saveData();
-  renderAdmin();
-}
-async function toggleCoefHour(ci, h) {
-  const c = DATA.coefficients[ci];
-  if (!c.hours) c.hours = [];
-  const idx = c.hours.indexOf(h);
-  if (idx >= 0) c.hours.splice(idx, 1);
-  else c.hours.push(h);
-  await saveData();
-  renderAdmin();
-}
-async function toggleCoefDay(ci, d) {
-  const c = DATA.coefficients[ci];
-  if (!c.days) c.days = [];
-  const idx = c.days.indexOf(d);
-  if (idx >= 0) c.days.splice(idx, 1);
-  else c.days.push(d);
-  await saveData();
-  renderAdmin();
-}
-async function deleteCoefficient(ci) {
-  if (!confirm('Удалить коэффициент?')) return;
-  DATA.coefficients.splice(ci, 1);
-  await saveData();
-  renderAdmin();
-}
-
-async function addStatus() {
-  if (!DATA.slot_statuses) DATA.slot_statuses = [];
-  DATA.slot_statuses.push({
-    id: 'st_' + Date.now(),
-    label: 'Новый статус',
-    color: 'red'
-  });
-  await saveData();
-  renderAdmin();
-}
-async function updateStatusLabel(si, val) {
-  DATA.slot_statuses[si].label = val;
-  await saveData();
-  renderAdmin();
-}
-async function updateStatusColor(si, color) {
-  DATA.slot_statuses[si].color = color;
-  await saveData();
-  renderAdmin();
-}
-async function deleteStatus(si) {
-  if (!confirm('Удалить статус? Слоты с этим статусом останутся закрытыми, но без подписи.')) return;
-  const statusId = DATA.slot_statuses[si].id;
-  DATA.slot_statuses.splice(si, 1);
-  if (DATA.weekly_schedule) {
-    for (const k in DATA.weekly_schedule) {
-      for (const h in DATA.weekly_schedule[k]) {
-        if (DATA.weekly_schedule[k][h] === statusId) DATA.weekly_schedule[k][h] = 'closed';
-      }
-    }
-  }
-  if (DATA.schedule) {
-    for (const k in DATA.schedule) {
-      for (const h in DATA.schedule[k]) {
-        if (DATA.schedule[k][h + '_status'] === statusId) delete DATA.schedule[k][h + '_status'];
-      }
-    }
-  }
-  await saveData();
-  renderAdmin();
-}
-
-function selectWeeklyDay(dn) { ADMIN.weeklyDay = dn; renderAdmin(); }
-async function toggleWeeklyHour(h) {
-  const wkKey = 'd' + ADMIN.weeklyDay;
-  if (!DATA.weekly_schedule) DATA.weekly_schedule = {};
-  if (!DATA.weekly_schedule[wkKey]) DATA.weekly_schedule[wkKey] = {};
-  const cur = DATA.weekly_schedule[wkKey][h];
-  if (cur) {
-    delete DATA.weekly_schedule[wkKey][h];
-  } else {
-    const defaultStatus = (DATA.slot_statuses || [])[0];
-    DATA.weekly_schedule[wkKey][h] = defaultStatus ? defaultStatus.id : 'closed';
-  }
-  await saveData();
-  renderAdmin();
-}
-async function clearWeeklyDay() {
-  const wkKey = 'd' + ADMIN.weeklyDay;
-  if (!DATA.weekly_schedule) DATA.weekly_schedule = {};
-  DATA.weekly_schedule[wkKey] = {};
-  await saveData();
-  renderAdmin();
-}
-
-async function resetData() {
-  if (!confirm('Сбросить все данные?')) return;
-  DATA = getDefaultData();
-  await saveData();
-  renderAdmin();
-}
-function getDefaultData() {
-  return {
-    "cities": [
-      {"name": "Варна", "fee": 0, "travel_hours": 1, "service_ids": []},
-      {"name": "Покровка", "fee": 300, "travel_hours": 1, "service_ids": []}
-    ],
-    "min_order": 1000,
-    "coefficient": 1.5,
-    "night_hours": [5, 6, 20, 21, 22, 23],
-    "maxToken": "",
-    "maxChatId": "",
-    "coefficients": [
-      {"id": "c1", "name": "Ночной тариф", "multiplier": 1.5, "color": "yellow", "hours": [5, 6, 20, 21, 22, 23], "days": [0, 1, 2, 3, 4, 5, 6]}
-    ],
-    "slot_statuses": [
-      {"id": "st_busy", "label": "Занято", "color": "red"},
-      {"id": "st_lunch", "label": "Обед", "color": "gray"},
-      {"id": "st_work", "label": "Основная работа", "color": "blue"},
-      {"id": "st_tech", "label": "Техника на ТО", "color": "orange"}
-    ],
-    "weekly_schedule": {},
-    "services": [
-      {"id": "snow", "name": "Уборка снега", "variants": [
-        {"id": "snow_loose", "name": "Рыхлый снег", "unit": "m3", "price": 300, "norm": 15},
-        {"id": "snow_wet", "name": "Мокрый снег", "unit": "m3", "price": 500, "norm": 8}
-      ]},
-      {"id": "grass", "name": "Покос травы", "variants": [
-        {"id": "grass_normal", "name": "Обычная трава", "unit": "m2", "price": 15, "norm": 300},
-        {"id": "grass_weed", "name": "Бурьян", "unit": "m2", "price": 25, "norm": 150}
-      ]},
-      {"id": "plow", "name": "Вспашка огорода", "variants": [
-        {"id": "plow_normal", "name": "Обычная земля", "unit": "m2", "price": 30, "norm": 200}
-      ]},
-      {"id": "saw", "name": "Работа с бензопилой", "variants": [
-        {"id": "saw_wood", "name": "Распил дров", "unit": "h", "price": 1000, "norm": 8}
-      ]},
-      {"id": "custom", "name": "Своя задача", "variants": [
-        {"id": "custom_hour", "name": "Почасовая работа", "unit": "h", "price": 800, "norm": 8}
-      ]}
-    ],
-    "orders": [],
-    "schedule": {},
-    "service_templates": []
-  };
-}
-
 async function init() {
   await loadData();
   if (IS_ADMIN) {
@@ -2550,6 +2129,23 @@ async function init() {
     document.getElementById('adminView').classList.add('hidden');
     document.getElementById('clientView').classList.remove('hidden');
     renderClient();
+    setInterval(async () => {
+      if (IS_ADMIN || SUCCESS_ORDER) return;
+      try {
+        await loadData();
+        if (CLIENT.startHour !== null) {
+          const slots = getDaySlots(CLIENT.date);
+          const needed = calcHours();
+          const travel = getTravelHours(CLIENT.city);
+          if (!findContiguousFree(slots, CLIENT.startHour, needed + travel)) {
+            CLIENT.startHour = null;
+            CLIENT.selectedHours = [];
+            alert('Выбранное время только что заняли. Выберите другое.');
+          }
+        }
+        renderClient();
+      } catch (e) {}
+    }, 15000);
   }
 }
 init();
@@ -2557,10 +2153,7 @@ init();
 </body>
 </html>
 """
-
-# Инициализируем таблицу в БД при старте (в том числе под gunicorn)
 ensure_db_schema()
-
 if __name__ == '__main__':
     port = int(os.environ.get('PORT', 5000))
     app.run(host='0.0.0.0', port=port)
