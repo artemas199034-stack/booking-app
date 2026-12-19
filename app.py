@@ -306,11 +306,16 @@ def format_order_message(order):
     lines = [
         f"🆕 Новая заявка #{order.get('number')}",
         f"📍 Село: {order.get('city')}",
-        f"🛠 Услуга: {order.get('service_name')} / {order.get('variant_name')}",
-        f"📝 {order.get('details')}",
     ]
-    if order.get('task_desc'):
-        lines.append(f"✏️ Задача: {order.get('task_desc')}")
+    tasks = order.get("tasks") or []
+    if tasks:
+        for i, t in enumerate(tasks, 1):
+            lines.append(f"{i}) {t.get('service_name')} / {t.get('variant_name')} — {t.get('details')}")
+            if t.get('task_desc'):
+                lines.append(f"   ✏️ {t.get('task_desc')}")
+    else:
+        lines.append(f"🛠 {order.get('service_name')} / {order.get('variant_name')}")
+        lines.append(f"📝 {order.get('details')}")
     lines.append(f"📅 Дата: {order.get('date')}")
     travel = order.get('travel_hours', 1)
     lines.append(f"⏰ Время: {order.get('start_hour')}:00 – {order.get('end_hour')}:00 ({order.get('hours')} ч.)")
@@ -1289,82 +1294,72 @@ function renderSlotHtml(h, slots, selectedArr, day, options) {
   return `<div class="${cls}" onclick="${onclick}">${h}:00${badge}${sub ? '<div class="sub">' + escapeHtml(sub) + '</div>' : ''}</div>`;
 }
 function renderTaskCard(t, idx, avail, travelH) {
-  const isVolUnit = (() => {
-    const v = getVariant(t.serviceId, t.variantId);
-    return v && (v.unit === 'm3' || v.unit === 'm2');
-  })();
+  const v0 = getVariant(t.serviceId, t.variantId);
+  const isVolUnit = v0 && (v0.unit === 'm3' || v0.unit === 'm2');
   const service = getService(t.serviceId);
-  let html = `<div class="task-box">
-    <div class="task-head">
-      <h4>Задача ${idx + 1}</h4>
-      ${CLIENT.tasks.length > 1 ? `<button onclick="removeTask(${idx})">Удалить</button>` : ''}
-    </div>`;
+  let html = '<div class="task-box">';
+  html += '<div class="task-head"><h4>Задача ' + (idx + 1) + '</h4>';
+  if (CLIENT.tasks.length > 1) html += '<button onclick="removeTask(' + idx + ')">Удалить</button>';
+  html += '</div>';
   html += '<div class="field"><label>Услуга</label><select onchange="handleTaskService(' + idx + ', this.value)">';
   html += '<option value="">— выберите —</option>';
   avail.forEach(s => {
-    html += `<option value="${s.id}" ${s.id === t.serviceId ? 'selected' : ''}>${escapeHtml(s.name)}</option>`;
+    html += '<option value="' + s.id + '"' + (s.id === t.serviceId ? ' selected' : '') + '>' + escapeHtml(s.name) + '</option>';
   });
   html += '</select></div>';
   if (service && service.variants.length > 1) {
     html += '<div class="field"><label>Вариант</label><select onchange="handleTaskVariant(' + idx + ', this.value)">';
     service.variants.forEach(vr => {
-      html += `<option value="${vr.id}" ${vr.id === t.variantId ? 'selected' : ''}>${escapeHtml(vr.name)} — ${vr.price} ${unitLabel(vr.unit)}</option>`;
+      html += '<option value="' + vr.id + '"' + (vr.id === t.variantId ? ' selected' : '') + '>' + escapeHtml(vr.name) + ' — ' + vr.price + ' ' + unitLabel(vr.unit) + '</option>';
     });
     html += '</select></div>';
   }
-  const v = getVariant(t.serviceId, t.variantId);
+  const v = v0;
   if (v) {
     if (isVolUnit) {
-      html += `<label class="toggle-label">
-        <input type="checkbox" ${t.unknownVolume ? 'checked' : ''} onchange="handleTaskUnknownVolume(${idx}, this.checked)">
-        <span>Не знаю точный объём</span>
-      </label>`;
+      html += '<label class="toggle-label"><input type="checkbox"' + (t.unknownVolume ? ' checked' : '') + ' onchange="handleTaskUnknownVolume(' + idx + ', this.checked)"><span>Не знаю точный объём</span></label>';
     }
     if (isVolUnit && !t.unknownVolume) {
       if (v.unit === 'm3') {
-        html += `<div class="field"><label>Площадь (м²)</label><input type="number" value="${t.area}" onchange="handleTaskArea(${idx}, this.value)"></div>`;
-        html += `<div class="field"><label>Толщина слоя (см)</label><input type="number" value="${t.thickness}" onchange="handleTaskThickness(${idx}, this.value)"></div>`;
-        html += `<div class="info-box">Объём: <b>${calcVolume(t).toFixed(2)} м³</b>, время: <b>${calcTaskHours(t)} ч.</b></div>`;
+        html += '<div class="field"><label>Площадь (м²)</label><input type="number" value="' + t.area + '" onchange="handleTaskArea(' + idx + ', this.value)"></div>';
+        html += '<div class="field"><label>Толщина слоя (см)</label><input type="number" value="' + t.thickness + '" onchange="handleTaskThickness(' + idx + ', this.value)"></div>';
+        html += '<div class="info-box">Объём: <b>' + calcVolume(t).toFixed(2) + ' м³</b>, время: <b>' + calcTaskHours(t) + ' ч.</b></div>';
       } else {
-        html += `<div class="field"><label>Площадь (м²)</label><input type="number" value="${t.area}" onchange="handleTaskArea(${idx}, this.value)"></div>`;
-        html += `<div class="info-box">Время: <b>${calcTaskHours(t)} ч.</b></div>`;
+        html += '<div class="field"><label>Площадь (м²)</label><input type="number" value="' + t.area + '" onchange="handleTaskArea(' + idx + ', this.value)"></div>';
+        html += '<div class="info-box">Время: <b>' + calcTaskHours(t) + ' ч.</b></div>';
       }
     } else if (isVolUnit && t.unknownVolume) {
-      html += `<div class="field"><label>Время работы</label>
-        <div class="counter">
-          <button onclick="handleTaskManualHours(${idx}, -1)" ${t.manualHours <= 1 ? 'disabled' : ''}>−</button>
-          <div class="val">${t.manualHours} ч.</div>
-          <button onclick="handleTaskManualHours(${idx}, 1)" ${t.manualHours >= 5 ? 'disabled' : ''}>+</button>
-        </div>
-      </div>`;
+      html += '<div class="field"><label>Время работы</label><div class="counter">';
+      html += '<button onclick="handleTaskManualHours(' + idx + ', -1)"' + (t.manualHours <= 1 ? ' disabled' : '') + '>−</button>';
+      html += '<div class="val">' + t.manualHours + ' ч.</div>';
+      html += '<button onclick="handleTaskManualHours(' + idx + ', 1)"' + (t.manualHours >= 5 ? ' disabled' : '') + '>+</button>';
+      html += '</div></div>';
     } else if (isManualTaskMode(t)) {
       if (v.unit === 'h') {
-        html += `<div class="field"><label>Опишите задачу</label><textarea onchange="handleTaskTaskDesc(${idx}, this.value)">${escapeHtml(t.taskDesc)}</textarea></div>`;
-        html += `<div class="field"><label>Часов (1–5)</label>
-          <div class="counter">
-            <button onclick="handleTaskManualHours(${idx}, -1)" ${t.manualHours <= 1 ? 'disabled' : ''}>−</button>
-            <div class="val">${t.manualHours} ч.</div>
-            <button onclick="handleTaskManualHours(${idx}, 1)" ${t.manualHours >= 5 ? 'disabled' : ''}>+</button>
-          </div>
-        </div>`;
+        html += '<div class="field"><label>Опишите задачу</label><textarea onchange="handleTaskTaskDesc(' + idx + ', this.value)">' + escapeHtml(t.taskDesc) + '</textarea></div>';
+        html += '<div class="field"><label>Часов (1–5)</label><div class="counter">';
+        html += '<button onclick="handleTaskManualHours(' + idx + ', -1)"' + (t.manualHours <= 1 ? ' disabled' : '') + '>−</button>';
+        html += '<div class="val">' + t.manualHours + ' ч.</div>';
+        html += '<button onclick="handleTaskManualHours(' + idx + ', 1)"' + (t.manualHours >= 5 ? ' disabled' : '') + '>+</button>';
+        html += '</div></div>';
       } else {
-        html += `<div class="field"><label>Опишите задачу</label><textarea onchange="handleTaskTaskDesc(${idx}, this.value)">${escapeHtml(t.taskDesc)}</textarea></div>`;
-        html += `<div class="field"><label>Количество (шт.)</label><input type="number" value="${t.qty}" onchange="handleTaskQty(${idx}, this.value)"></div>`;
+        html += '<div class="field"><label>Опишите задачу</label><textarea onchange="handleTaskTaskDesc(' + idx + ', this.value)">' + escapeHtml(t.taskDesc) + '</textarea></div>';
+        html += '<div class="field"><label>Количество (шт.)</label><input type="number" value="' + t.qty + '" onchange="handleTaskQty(' + idx + ', this.value)"></div>';
       }
     }
     if (isCustomTask(t)) {
-      html += `<div class="field"><label>Фото (до 5)</label>
-        <div class="photo-btns">
-          <button type="button" onclick="triggerCamera(${idx})">📷 Фото</button>
-          <button type="button" onclick="triggerGallery(${idx})">🖼️ Галерея</button>
-        </div>
-        <input type="file" id="cameraInput${idx}" accept="image/*" capture="environment" class="hidden" onchange="handlePhotos(${idx}, this.files); this.value='';">
-        <input type="file" id="galleryInput${idx}" accept="image/*" multiple class="hidden" onchange="handlePhotos(${idx}, this.files); this.value='';">
-      </div>`;
+      html += '<div class="field"><label>Фото (до 5)</label>';
+      html += '<div class="photo-btns">';
+      html += '<button type="button" onclick="triggerCamera(' + idx + ')">📷 Фото</button>';
+      html += '<button type="button" onclick="triggerGallery(' + idx + ')">🖼️ Галерея</button>';
+      html += '</div>';
+      html += '<input type="file" id="cameraInput' + idx + '" accept="image/*" capture="environment" class="hidden" onchange="handlePhotos(' + idx + ', this.files); this.value=\'\';">';
+      html += '<input type="file" id="galleryInput' + idx + '" accept="image/*" multiple class="hidden" onchange="handlePhotos(' + idx + ', this.files); this.value=\'\';">';
+      html += '</div>';
       if (t.photos.length > 0) {
         html += '<div class="thumbs-grid">';
         t.photos.forEach((p, pi) => {
-          html += `<div class="thumb"><img src="${p}" onclick="openLightbox(this.src)"><button class="del" onclick="removePhoto(${idx}, ${pi})">×</button></div>`;
+          html += '<div class="thumb"><img src="' + p + '" onclick="openLightbox(this.src)"><button class="del" onclick="removePhoto(' + idx + ', ' + pi + ')">×</button></div>';
         });
         html += '</div>';
       }
@@ -1394,18 +1389,18 @@ function renderClient() {
   html += '<div class="card"><h3><span class="step-num">1</span>Локация</h3>';
   html += '<div class="field"><label>Населённый пункт</label><select onchange="handleCityChange(this.value)">';
   DATA.cities.forEach(c => {
-    const label = c.fee > 0 ? `${c.name} (+${c.fee} ₽ выезд)` : c.name;
-    html += `<option value="${escapeHtml(c.name)}" ${c.name === CLIENT.city ? 'selected' : ''}>${escapeHtml(label)}</option>`;
+    const label = c.fee > 0 ? (c.name + ' (+' + c.fee + ' ₽ выезд)') : c.name;
+    html += '<option value="' + escapeHtml(c.name) + '"' + (c.name === CLIENT.city ? ' selected' : '') + '>' + escapeHtml(label) + '</option>';
   });
   html += '</select></div></div>';
   html += '<div class="card"><h3><span class="step-num">2</span>Задачи</h3>';
   CLIENT.tasks.forEach((t, idx) => { html += renderTaskCard(t, idx, avail, travelH); });
-  html += `<button class="btn btn-outline" style="width:100%;" onclick="addTask()">+ Добавить задачу</button>`;
+  html += '<button class="btn btn-outline" style="width:100%;" onclick="addTask()">+ Добавить задачу</button>';
   const h = calcHours();
-  html += `<div class="info-box" style="background:var(--accent);color:#fff;margin-top:12px;"><b>Расчётное время: ${h} ч. (+${travelH} ч. на дорогу)</b></div>`;
+  html += '<div class="info-box" style="background:var(--accent);color:#fff;margin-top:12px;"><b>Расчётное время: ' + h + ' ч. (+' + travelH + ' ч. на дорогу)</b></div>';
   html += '</div>';
   html += '<div class="card"><h3><span class="step-num">3</span>Дата и время</h3>';
-  html += `<div class="field"><label>Дата</label><input type="date" value="${CLIENT.date}" onchange="handleDateChange(this.value)"></div>`;
+  html += '<div class="field"><label>Дата</label><input type="date" value="' + CLIENT.date + '" onchange="handleDateChange(this.value)"></div>';
   const slots = getDaySlots(CLIENT.date);
   const neededHours = calcHours();
   html += '<div class="slots-grid">';
@@ -1414,25 +1409,25 @@ function renderClient() {
   }
   html += '</div>';
   if (CLIENT.startHour !== null) {
-    html += `<div class="info-box">Выбрано: <b>${CLIENT.startHour}:00 – ${CLIENT.startHour + neededHours}:00</b> (${neededHours} ч.), затем 🚗 дорога ${travelH} ч.</div>`;
+    html += '<div class="info-box">Выбрано: <b>' + CLIENT.startHour + ':00 – ' + (CLIENT.startHour + neededHours) + ':00</b> (' + neededHours + ' ч.), затем 🚗 дорога ' + travelH + ' ч.</div>';
   }
   html += '</div>';
   const calc = calcTotal();
   html += '<div class="card"><h3><span class="step-num">4</span>Контакты</h3>';
-  html += `<div class="field"><label>Имя *</label><input type="text" value="${escapeHtml(CLIENT.name)}" onchange="handleNameChange(this.value)"></div>`;
-  html += `<div class="field"><label>Телефон *</label><input type="tel" value="${escapeHtml(CLIENT.phone)}" oninput="onPhoneInput(this)" placeholder="+7 (999) 000-00-00"></div>`;
-  html += `<div class="field"><label>Адрес *</label><input type="text" value="${escapeHtml(CLIENT.address)}" onchange="handleAddressChange(this.value)"></div>`;
+  html += '<div class="field"><label>Имя *</label><input type="text" value="' + escapeHtml(CLIENT.name) + '" onchange="handleNameChange(this.value)"></div>';
+  html += '<div class="field"><label>Телефон *</label><input type="tel" value="' + escapeHtml(CLIENT.phone) + '" oninput="onPhoneInput(this)" placeholder="+7 (999) 000-00-00"></div>';
+  html += '<div class="field"><label>Адрес *</label><input type="text" value="' + escapeHtml(CLIENT.address) + '" onchange="handleAddressChange(this.value)"></div>';
   html += '<div class="info-box">';
   CLIENT.tasks.forEach((t, idx) => {
     if (!t.serviceId) return;
     const v = getVariant(t.serviceId, t.variantId);
     const s = getService(t.serviceId);
-    html += `<div class="info-row"><span>Задача ${idx + 1}</span><span>${s ? escapeHtml(s.name) : ''} / ${v ? escapeHtml(v.name) : ''}</span></div>`;
+    html += '<div class="info-row"><span>Задача ' + (idx + 1) + '</span><span>' + (s ? escapeHtml(s.name) : '') + ' / ' + (v ? escapeHtml(v.name) : '') + '</span></div>';
   });
-  html += `<div class="info-row"><span>Время работы</span><span>${calc.hours} ч. + ${travelH} ч. дорога</span></div>`;
-  if (calc.minApplied) html += `<div class="info-row"><span>Применена минимальная сумма: ${DATA.min_order} ₽</span><span></span></div>`;
-  if (calc.fee > 0) html += `<div class="info-row"><span>Выезд в ${escapeHtml(CLIENT.city)}</span><span>+${calc.fee} ₽</span></div>`;
-  html += `<div class="info-row total"><span>Итого</span><span>${calc.total} ₽</span></div>`;
+  html += '<div class="info-row"><span>Время работы</span><span>' + calc.hours + ' ч. + ' + travelH + ' ч. дорога</span></div>';
+  if (calc.minApplied) html += '<div class="info-row"><span>Применена минимальная сумма: ' + DATA.min_order + ' ₽</span><span></span></div>';
+  if (calc.fee > 0) html += '<div class="info-row"><span>Выезд в ' + escapeHtml(CLIENT.city) + '</span><span>+' + calc.fee + ' ₽</span></div>';
+  html += '<div class="info-row total"><span>Итого</span><span>' + calc.total + ' ₽</span></div>';
   html += '</div>';
   html += '<button class="btn" style="width:100%;margin-top:12px;" onclick="submitOrder()">Оформить заявку</button>';
   html += '</div>';
@@ -1445,19 +1440,19 @@ function renderSuccessScreen() {
   const dayNames = ['Воскресенье', 'Понедельник', 'Вторник', 'Среда', 'Четверг', 'Пятница', 'Суббота'];
   let html = '<div class="success-card">';
   html += '<div class="success-icon">✅</div>';
-  html += `<h2>Заявка #${o.number} принята!</h2>`;
+  html += '<h2>Заявка #' + o.number + ' принята!</h2>';
   html += '<div style="color:var(--text-muted);margin-bottom:14px;">Мы свяжемся с вами</div>';
   html += '<div class="success-details">';
   const tasks = o.tasks || [];
   tasks.forEach((t, i) => {
-    html += `<div class="row-item"><span>Задача ${i + 1}</span><b>${escapeHtml(t.service_name)} / ${escapeHtml(t.variant_name)}</b></div>`;
+    html += '<div class="row-item"><span>Задача ' + (i + 1) + '</span><b>' + escapeHtml(t.service_name) + ' / ' + escapeHtml(t.variant_name) + '</b></div>';
   });
-  html += `<div class="row-item"><span>Село</span><b>${escapeHtml(o.city)}</b></div>`;
-  if (o.address) html += `<div class="row-item"><span>Адрес</span><b>${escapeHtml(o.address)}</b></div>`;
-  html += `<div class="row-item"><span>Дата</span><b>${fmtDate(o.date)} (${dayNames[day]})</b></div>`;
-  html += `<div class="row-item"><span>Время</span><b>${o.start_hour}:00 – ${o.end_hour}:00</b></div>`;
-  html += `<div class="row-item"><span>Дорога</span><b>+${o.travel_hours || 1} ч.</b></div>`;
-  html += `<div class="row-item" style="border-top:1px solid var(--border);margin-top:8px;padding-top:10px;"><span>Итого</span><b style="color:var(--accent);font-size:17px;">${o.total} ₽</b></div>`;
+  html += '<div class="row-item"><span>Село</span><b>' + escapeHtml(o.city) + '</b></div>';
+  if (o.address) html += '<div class="row-item"><span>Адрес</span><b>' + escapeHtml(o.address) + '</b></div>';
+  html += '<div class="row-item"><span>Дата</span><b>' + fmtDate(o.date) + ' (' + dayNames[day] + ')</b></div>';
+  html += '<div class="row-item"><span>Время</span><b>' + o.start_hour + ':00 – ' + o.end_hour + ':00</b></div>';
+  html += '<div class="row-item"><span>Дорога</span><b>+' + (o.travel_hours || 1) + ' ч.</b></div>';
+  html += '<div class="row-item" style="border-top:1px solid var(--border);margin-top:8px;padding-top:10px;"><span>Итого</span><b style="color:var(--accent);font-size:17px;">' + o.total + ' ₽</b></div>';
   html += '</div>';
   html += '<button class="btn btn-outline" style="width:100%;" onclick="newOrder()">Оформить ещё один заказ</button>';
   html += '</div>';
@@ -1498,12 +1493,12 @@ async function submitOrder() {
   const tasksPayload = CLIENT.tasks.map(t => {
     const v = getVariant(t.serviceId, t.variantId);
     const s = getService(t.serviceId);
-    let detailsText = `${v.name}`;
-    if (isUnknownVolumeMode(t)) detailsText = `Объём не указан (бронь ${t.manualHours} ч.)`;
-    else if (v.unit === 'm3') detailsText = `${v.name} (${t.area}м²/${t.thickness}см)`;
-    else if (v.unit === 'm2') detailsText = `${v.name} (${t.area}м²)`;
-    else if (v.unit === 'h') detailsText = `${v.name}${t.taskDesc ? ' (' + t.taskDesc + ')' : ''} — ${t.manualHours} ч.`;
-    else detailsText = `${v.name} (${t.qty} ед.)`;
+    let detailsText = v.name;
+    if (isUnknownVolumeMode(t)) detailsText = 'Объём не указан (бронь ' + t.manualHours + ' ч.)';
+    else if (v.unit === 'm3') detailsText = v.name + ' (' + t.area + 'м²/' + t.thickness + 'см)';
+    else if (v.unit === 'm2') detailsText = v.name + ' (' + t.area + 'м²)';
+    else if (v.unit === 'h') detailsText = v.name + (t.taskDesc ? ' (' + t.taskDesc + ')' : '') + ' — ' + t.manualHours + ' ч.';
+    else detailsText = v.name + ' (' + t.qty + ' ед.)';
     return {
       service_id: t.serviceId, variant_id: t.variantId,
       service_name: s.name, variant_name: v.name,
@@ -1531,7 +1526,7 @@ async function submitOrder() {
     photos: first.photos,
     status: tasksPayload.some(t => t.service_id === 'custom') ? 'pending' : 'confirmed',
     total: calc.total,
-    details: tasksPayload.map((t, i) => `${i+1}) ${t.details}`).join('; '),
+    details: tasksPayload.map((t, i) => (i+1) + ') ' + t.details).join('; '),
     tasks: tasksPayload,
     created: new Date().toISOString()
   };
@@ -1559,9 +1554,9 @@ function renderAdmin() {
   html += '<div class="admin-tabs">';
   ['orders', 'schedule', 'services', 'settings'].forEach(t => {
     const labels = {orders: 'Заявки', schedule: 'Расписание', services: 'Услуги', settings: 'Настройки'};
-    html += `<button class="${ADMIN.tab === t ? 'active' : ''}" onclick="switchAdminTab('${t}')">${labels[t]}</button>`;
+    html += '<button class="' + (ADMIN.tab === t ? 'active' : '') + '" onclick="switchAdminTab(\'' + t + '\')">' + labels[t] + '</button>';
   });
-  html += `<button onclick="manualRefresh()" style="margin-left:auto;">🔄</button>`;
+  html += '<button onclick="manualRefresh()" style="margin-left:auto;">🔄</button>';
   html += '</div>';
   if (ADMIN.tab === 'orders') html += renderAdminOrders();
   else if (ADMIN.tab === 'schedule') html += renderAdminSchedule();
@@ -1610,8 +1605,8 @@ function renderAdminOrders() {
     if (tasks.length > 1) {
       tasksHtml = '<div style="margin:6px 0;">';
       tasks.forEach((t, i) => {
-        tasksHtml += `<div class="order-line">${i+1}) ${escapeHtml(t.service_name)} — ${escapeHtml(t.details)}</div>`;
-        if (t.task_desc) tasksHtml += `<div class="order-line" style="font-size:12px;color:var(--text-muted);">✏️ ${escapeHtml(t.task_desc)}</div>`;
+        tasksHtml += '<div class="order-line">' + (i+1) + ') ' + escapeHtml(t.service_name) + ' — ' + escapeHtml(t.details) + '</div>';
+        if (t.task_desc) tasksHtml += '<div class="order-line" style="font-size:12px;color:var(--text-muted);">✏️ ' + escapeHtml(t.task_desc) + '</div>';
       });
       tasksHtml += '</div>';
     }
@@ -1621,45 +1616,38 @@ function renderAdminOrders() {
     else if (o.photos) allPhotos = o.photos;
     if (allPhotos.length) {
       photosHtml = '<div class="admin-photos">';
-      allPhotos.forEach(p => { photosHtml += `<div class="thumb"><img src="${p}" onclick="openLightbox(this.src)"></div>`; });
+      allPhotos.forEach(p => { photosHtml += '<div class="thumb"><img src="' + p + '" onclick="openLightbox(this.src)"></div>'; });
       photosHtml += '</div>';
     }
     let actionsHtml = '<div class="order-actions">';
     if (st === 'pending') {
-      actionsHtml += `<button class="btn btn-green btn-sm" onclick="confirmOrder(${o.id})">✓ Подтвердить</button>`;
-      actionsHtml += `<button class="btn btn-red btn-sm" onclick="rejectOrder(${o.id})">Отклонить</button>`;
+      actionsHtml += '<button class="btn btn-green btn-sm" onclick="confirmOrder(' + o.id + ')">✓ Подтвердить</button>';
+      actionsHtml += '<button class="btn btn-red btn-sm" onclick="rejectOrder(' + o.id + ')">Отклонить</button>';
     } else {
-      actionsHtml += `<button class="btn btn-sm" onclick="openMoveOrder(${o.id})">Перенести</button>`;
-      actionsHtml += `<button class="btn btn-red btn-sm" onclick="rejectOrder(${o.id})">Отменить</button>`;
+      actionsHtml += '<button class="btn btn-sm" onclick="openMoveOrder(' + o.id + ')">Перенести</button>';
+      actionsHtml += '<button class="btn btn-red btn-sm" onclick="rejectOrder(' + o.id + ')">Отменить</button>';
     }
     actionsHtml += '</div>';
     const mapUrl = mapsLink(o);
     let addressHtml = '';
     if (o.address) {
-      addressHtml = `<div class="order-line">Адрес: <span style="color:var(--accent);">${escapeHtml(o.address)}</span></div>`;
-      if (mapUrl) addressHtml += `<div style="margin-top:6px;"><a href="${mapUrl}" target="_blank" style="display:inline-flex;padding:7px 11px;border-radius:8px;font-weight:600;font-size:13px;color:#fff;background:#16A34A;text-decoration:none;">📍 Google Карты</a></div>`;
+      addressHtml = '<div class="order-line">Адрес: <span style="color:var(--accent);">' + escapeHtml(o.address) + '</span></div>';
+      if (mapUrl) addressHtml += '<div style="margin-top:6px;"><a href="' + mapUrl + '" target="_blank" style="display:inline-flex;padding:7px 11px;border-radius:8px;font-weight:600;font-size:13px;color:#fff;background:#16A34A;text-decoration:none;">📍 Google Карты</a></div>';
     } else {
-      addressHtml = `<div class="order-line">Адрес: —</div>`;
+      addressHtml = '<div class="order-line">Адрес: —</div>';
     }
     const travelH = o.travel_hours || 1;
-    html += `<div class="order-card">
-      <div class="order-head">
-        <div class="order-num">#${o.number} ${statusBadge(st)}</div>
-        <div class="order-date">${fmtDate(o.date)} | ${o.start_hour}:00–${o.end_hour}:00 (${o.hours} ч.) + 🚗 ${travelH} ч.</div>
-      </div>
-      <div class="order-line"><b>${escapeHtml(o.city)} | ${escapeHtml(o.service_name)}</b></div>
-      <div class="order-line">${escapeHtml(o.details)}</div>
-      ${tasksHtml}
-      ${photosHtml}
-      <div class="order-line" style="margin-top:8px;">Клиент: <b>${escapeHtml(o.name)}</b></div>
-      <div class="order-line">Телефон: <b>${escapeHtml(o.phone)}</b></div>
-      ${addressHtml}
-      <div class="contact-btns">
-        <a class="call" href="tel:${escapeHtml(o.phone)}">📞 Позвонить</a>
-        <a class="max" href="${maxLink(o.phone)}" target="_blank">💬 MAX</a>
-      </div>
-      ${actionsHtml}
-    </div>`;
+    html += '<div class="order-card">';
+    html += '<div class="order-head"><div class="order-num">#' + o.number + ' ' + statusBadge(st) + '</div><div class="order-date">' + fmtDate(o.date) + ' | ' + o.start_hour + ':00–' + o.end_hour + ':00 (' + o.hours + ' ч.) + 🚗 ' + travelH + ' ч.</div></div>';
+    html += '<div class="order-line"><b>' + escapeHtml(o.city) + ' | ' + escapeHtml(o.service_name) + '</b></div>';
+    html += '<div class="order-line">' + escapeHtml(o.details) + '</div>';
+    html += tasksHtml + photosHtml;
+    html += '<div class="order-line" style="margin-top:8px;">Клиент: <b>' + escapeHtml(o.name) + '</b></div>';
+    html += '<div class="order-line">Телефон: <b>' + escapeHtml(o.phone) + '</b></div>';
+    html += addressHtml;
+    html += '<div class="contact-btns"><a class="call" href="tel:' + escapeHtml(o.phone) + '">📞 Позвонить</a><a class="max" href="' + maxLink(o.phone) + '" target="_blank">💬 MAX</a></div>';
+    html += actionsHtml;
+    html += '</div>';
   });
   return html;
 }
@@ -1677,19 +1665,15 @@ async function rejectOrder(id) {
   renderAdmin();
 }
 function renderAdminSchedule() {
-  let html = `<div class="card"><label>Дата</label><input type="date" value="${ADMIN.scheduleDate}" onchange="ADMIN.scheduleDate=this.value;renderAdmin()"></div>`;
-  html += `<div class="card" style="background:var(--yellow);color:var(--yellow-text);font-size:13px;">ℹ️ 🚗 Жёлтые плитки — время на дорогу.</div>`;
+  let html = '<div class="card"><label>Дата</label><input type="date" value="' + ADMIN.scheduleDate + '" onchange="ADMIN.scheduleDate=this.value;renderAdmin()"></div>';
+  html += '<div class="card" style="background:var(--yellow);color:var(--yellow-text);font-size:13px;">ℹ️ 🚗 Жёлтые плитки — время на дорогу.</div>';
   const day = dayOfWeek(ADMIN.scheduleDate);
   const slots = getDaySlots(ADMIN.scheduleDate);
-  html += `<div class="card">
-    <div class="city-head">
-      <h4>Расписание на ${fmtDate(ADMIN.scheduleDate)}</h4>
-      <button class="btn btn-sm" onclick="openAll()">Открыть</button>
-      <button class="btn btn-red btn-sm" onclick="closeAll()">Закрыть</button>
-    </div>
-    <div class="slots-grid">`;
+  html += '<div class="card"><div class="city-head"><h4>Расписание на ' + fmtDate(ADMIN.scheduleDate) + '</h4>';
+  html += '<button class="btn btn-sm" onclick="openAll()">Открыть</button><button class="btn btn-red btn-sm" onclick="closeAll()">Закрыть</button></div>';
+  html += '<div class="slots-grid">';
   for (let h = 5; h <= 23; h++) html += renderSlotHtml(h, slots, [], day, {mode: 'admin'});
-  html += `</div></div>`;
+  html += '</div></div>';
   return html;
 }
 async function toggleSlot(hour) {
@@ -1722,12 +1706,12 @@ async function closeAll() {
 function openSlotStatusMenu(hour) {
   const statuses = DATA.slot_statuses || [];
   let html = '<div class="modal-bg" onclick="closeModal(event)"><div class="modal" onclick="event.stopPropagation()">';
-  html += `<h3>Слот ${hour}:00</h3>`;
+  html += '<h3>Слот ' + hour + ':00</h3>';
   statuses.forEach(s => {
-    html += `<button class="btn btn-outline" style="text-align:left;margin-bottom:6px;" onclick="applySlotStatus(${hour}, '${s.id}')">${escapeHtml(s.label)}</button>`;
+    html += '<button class="btn btn-outline" style="text-align:left;margin-bottom:6px;" onclick="applySlotStatus(' + hour + ', \'' + s.id + '\')">' + escapeHtml(s.label) + '</button>';
   });
-  html += `<button class="btn btn-gray" style="width:100%;margin-bottom:8px;" onclick="removeSlotStatus(${hour})">Открыть</button>`;
-  html += `<button class="btn btn-outline" style="width:100%;" onclick="closeModal()">Отмена</button>`;
+  html += '<button class="btn btn-gray" style="width:100%;margin-bottom:8px;" onclick="removeSlotStatus(' + hour + ')">Открыть</button>';
+  html += '<button class="btn btn-outline" style="width:100%;" onclick="closeModal()">Отмена</button>';
   html += '</div></div>';
   document.getElementById('modalRoot').innerHTML = html;
 }
@@ -1768,27 +1752,27 @@ function renderMoveModal() {
   const needed = o.hours;
   const travel = getTravelHours(MOVE_ORDER.city);
   let html = '<div class="modal-bg" onclick="closeModal(event)"><div class="modal" onclick="event.stopPropagation()">';
-  html += `<h3>Перенос заявки #${o.number}</h3>`;
-  html += `<div class="field"><label>Дата</label><input type="date" value="${MOVE_ORDER.date}" onchange="MOVE_ORDER.date=this.value;MOVE_ORDER.startHour=null;renderMoveModal()"></div>`;
+  html += '<h3>Перенос заявки #' + o.number + '</h3>';
+  html += '<div class="field"><label>Дата</label><input type="date" value="' + MOVE_ORDER.date + '" onchange="MOVE_ORDER.date=this.value;MOVE_ORDER.startHour=null;renderMoveModal()"></div>';
   html += '<div class="field"><label>Город</label><select onchange="MOVE_ORDER.city=this.value;MOVE_ORDER.startHour=null;renderMoveModal()">';
   DATA.cities.forEach(c => {
-    html += `<option value="${escapeHtml(c.name)}" ${c.name === MOVE_ORDER.city ? 'selected' : ''}>${escapeHtml(c.name)}</option>`;
+    html += '<option value="' + escapeHtml(c.name) + '"' + (c.name === MOVE_ORDER.city ? ' selected' : '') + '>' + escapeHtml(c.name) + '</option>';
   });
   html += '</select></div>';
-  html += `<div class="field"><label>Новый стартовый час (${needed} ч. + 🚗 ${travel} ч.)</label><div class="slots-grid">`;
+  html += '<div class="field"><label>Новый стартовый час (' + needed + ' ч. + 🚗 ' + travel + ' ч.)</label><div class="slots-grid">';
   for (let h = 5; h <= 23; h++) {
     const st = slots[h];
     let eff = st.type === 'free';
     if ((st.type === 'busy' || st.type === 'travel') && st.order.id === o.id) eff = true;
     if (eff && findContiguousFreeExcluding(slots, h, needed + travel, o.id)) {
       const sel = MOVE_ORDER.startHour === h;
-      html += `<div class="slot ${sel ? 'selected' : ''}" onclick="MOVE_ORDER.startHour=${h};renderMoveModal()">${h}:00</div>`;
+      html += '<div class="slot ' + (sel ? 'selected' : '') + '" onclick="MOVE_ORDER.startHour=' + h + ';renderMoveModal()">' + h + ':00</div>';
     } else {
-      html += `<div class="slot busy">${h}:00</div>`;
+      html += '<div class="slot busy">' + h + ':00</div>';
     }
   }
   html += '</div></div>';
-  html += `<div style="display:flex;gap:8px;margin-top:12px;"><button class="btn" style="flex:1;" onclick="saveMove()" ${MOVE_ORDER.startHour === null ? 'disabled' : ''}>Сохранить</button><button class="btn btn-outline" style="flex:1;" onclick="closeModal()">Отмена</button></div>`;
+  html += '<div style="display:flex;gap:8px;margin-top:12px;"><button class="btn" style="flex:1;" onclick="saveMove()"' + (MOVE_ORDER.startHour === null ? ' disabled' : '') + '>Сохранить</button><button class="btn btn-outline" style="flex:1;" onclick="closeModal()">Отмена</button></div>';
   html += '</div></div>';
   document.getElementById('modalRoot').innerHTML = html;
 }
@@ -1817,27 +1801,24 @@ async function saveMove() {
   renderAdmin();
 }
 function renderAdminServices() {
-  let html = `<div class="card"><h4>Новая услуга</h4>
-    <div class="row"><input type="text" id="newServiceName" placeholder="Название"><button class="btn" onclick="addService()">+</button></div>
-  </div>`;
+  let html = '<div class="card"><h4>Новая услуга</h4><div class="row"><input type="text" id="newServiceName" placeholder="Название"><button class="btn" onclick="addService()">+</button></div></div>';
   DATA.services.forEach((s, si) => {
-    html += `<div class="service-card">
-      <div class="service-head"><h4>${escapeHtml(s.name)}</h4><button class="btn btn-red btn-sm" onclick="deleteService(${si})">Удалить</button></div>`;
+    html += '<div class="service-card"><div class="service-head"><h4>' + escapeHtml(s.name) + '</h4><button class="btn btn-red btn-sm" onclick="deleteService(' + si + ')">Удалить</button></div>';
     s.variants.forEach((v, vi) => {
-      html += `<div class="variant-row">
-        <input type="text" value="${escapeHtml(v.name)}" onchange="updateVariant(${si},${vi},'name',this.value)">
-        <select onchange="updateVariant(${si},${vi},'unit',this.value)">
-          <option value="m3" ${v.unit==='m3'?'selected':''}>м³</option>
-          <option value="m2" ${v.unit==='m2'?'selected':''}>м²</option>
-          <option value="h" ${v.unit==='h'?'selected':''}>ч</option>
-          <option value="sht" ${v.unit==='sht'?'selected':''}>шт</option>
-        </select>
-        <input type="number" value="${v.price}" onchange="updateVariant(${si},${vi},'price',parseFloat(this.value)||0)">
-        <input type="number" value="${v.norm}" onchange="updateVariant(${si},${vi},'norm',parseFloat(this.value)||1)">
-        <button class="del-btn" onclick="deleteVariant(${si},${vi})">×</button>
-      </div>`;
+      html += '<div class="variant-row">';
+      html += '<input type="text" value="' + escapeHtml(v.name) + '" onchange="updateVariant(' + si + ',' + vi + ',\'name\',this.value)">';
+      html += '<select onchange="updateVariant(' + si + ',' + vi + ',\'unit\',this.value)">';
+      html += '<option value="m3"' + (v.unit==='m3'?' selected':'') + '>м³</option>';
+      html += '<option value="m2"' + (v.unit==='m2'?' selected':'') + '>м²</option>';
+      html += '<option value="h"' + (v.unit==='h'?' selected':'') + '>ч</option>';
+      html += '<option value="sht"' + (v.unit==='sht'?' selected':'') + '>шт</option>';
+      html += '</select>';
+      html += '<input type="number" value="' + v.price + '" onchange="updateVariant(' + si + ',' + vi + ',\'price\',parseFloat(this.value)||0)">';
+      html += '<input type="number" value="' + v.norm + '" onchange="updateVariant(' + si + ',' + vi + ',\'norm\',parseFloat(this.value)||1)">';
+      html += '<button class="del-btn" onclick="deleteVariant(' + si + ',' + vi + ')">×</button>';
+      html += '</div>';
     });
-    html += `<button class="btn btn-sm" onclick="addVariant(${si})">+ Вариант</button></div>`;
+    html += '<button class="btn btn-sm" onclick="addVariant(' + si + ')">+ Вариант</button></div>';
   });
   return html;
 }
@@ -1875,31 +1856,24 @@ async function deleteVariant(si, vi) {
 }
 function renderAdminSettings() {
   let html = '';
-  html += `<div class="card"><h4>Минимальная сумма</h4>
-    <div class="field"><input type="number" value="${DATA.min_order}" onchange="DATA.min_order=parseFloat(this.value)||0;saveData()"></div>
-  </div>`;
-  html += `<div class="card"><h4>Города, выезд и часы дороги</h4>
-    <div class="row" style="margin-bottom:10px;">
-      <input type="text" id="newCityName" placeholder="Название">
-      <input type="number" id="newCityFee" placeholder="Выезд ₽" value="0" style="max-width:100px;flex:0 0 100px;">
-      <button class="btn" onclick="addCity()">+</button>
-    </div>`;
+  html += '<div class="card"><h4>Минимальная сумма</h4><div class="field"><input type="number" value="' + DATA.min_order + '" onchange="DATA.min_order=parseFloat(this.value)||0;saveData()"></div></div>';
+  html += '<div class="card"><h4>Города, выезд и часы дороги</h4>';
+  html += '<div class="row" style="margin-bottom:10px;"><input type="text" id="newCityName" placeholder="Название"><input type="number" id="newCityFee" placeholder="Выезд ₽" value="0" style="max-width:100px;flex:0 0 100px;"><button class="btn" onclick="addCity()">+</button></div>';
   DATA.cities.forEach((c, i) => {
-    html += `<div class="city-chip">
-      <span class="city-name">${escapeHtml(c.name)}</span>
-      <input type="number" class="fee-input" value="${c.fee}" onchange="DATA.cities[${i}].fee=parseFloat(this.value)||0;saveData()">
-      <span class="fee-suffix">₽</span>
-      <input type="number" class="fee-input" value="${c.travel_hours || 1}" min="1" onchange="DATA.cities[${i}].travel_hours=Math.max(1,parseInt(this.value)||1);saveData()">
-      <span class="fee-suffix">ч.🚗</span>
-      <button onclick="DATA.cities.splice(${i},1);saveData();renderAdmin()">×</button>
-    </div>`;
+    html += '<div class="city-chip">';
+    html += '<span class="city-name">' + escapeHtml(c.name) + '</span>';
+    html += '<input type="number" class="fee-input" value="' + c.fee + '" onchange="DATA.cities[' + i + '].fee=parseFloat(this.value)||0;saveData()">';
+    html += '<span class="fee-suffix">₽</span>';
+    html += '<input type="number" class="fee-input" value="' + (c.travel_hours || 1) + '" min="1" onchange="DATA.cities[' + i + '].travel_hours=Math.max(1,parseInt(this.value)||1);saveData()">';
+    html += '<span class="fee-suffix">ч.🚗</span>';
+    html += '<button onclick="DATA.cities.splice(' + i + ',1);saveData();renderAdmin()">×</button>';
+    html += '</div>';
   });
   html += '</div>';
-  html += `<div class="card"><h4>Уведомления MAX</h4>
-    <div class="field"><label>Токен</label><input type="text" value="${escapeHtml(DATA.maxToken || '')}" onchange="DATA.maxToken=this.value;saveData()"></div>
-    <div class="field"><label>Chat ID</label><input type="text" value="${escapeHtml(DATA.maxChatId || '')}" onchange="DATA.maxChatId=this.value;saveData()"></div>
-    <button class="btn btn-sm" style="width:100%;" onclick="testMaxNotification()">📤 Тест</button>
-  </div>`;
+  html += '<div class="card"><h4>Уведомления MAX</h4>';
+  html += '<div class="field"><label>Токен</label><input type="text" value="' + escapeHtml(DATA.maxToken || '') + '" onchange="DATA.maxToken=this.value;saveData()"></div>';
+  html += '<div class="field"><label>Chat ID</label><input type="text" value="' + escapeHtml(DATA.maxChatId || '') + '" onchange="DATA.maxChatId=this.value;saveData()"></div>';
+  html += '<button class="btn btn-sm" style="width:100%;" onclick="testMaxNotification()">📤 Тест</button></div>';
   return html;
 }
 async function addCity() {
@@ -1923,7 +1897,13 @@ async function testMaxNotification() {
   alert(j.ok ? '✅ Отправлено' : '❌ Ошибка: ' + (j.error || 'неизвестно'));
 }
 async function init() {
-  await loadData();
+  try {
+    await loadData();
+  } catch (e) {
+    console.error('Init error:', e);
+    document.getElementById('clientView').innerHTML = '<div class="card">Ошибка загрузки. Обновите страницу.</div>';
+    return;
+  }
   if (IS_ADMIN) {
     document.getElementById('brandTitle').textContent = 'Админ-панель';
     document.getElementById('clientView').classList.add('hidden');
