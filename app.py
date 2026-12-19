@@ -14,15 +14,16 @@ elif os.path.exists('/content/drive/MyDrive'):
 else:
     DATA_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'app_data.json')
 
-MAX_API_URL = "https://botapi.max.ru/messages"
-ADMIN_SECRET = "admin-9821"
+MAX_API_URL = "https://platform-api2.max.ru/messages"
+ADMIN_SECRET = os.environ.get("ADMIN_SECRET", "admin-9821")
+ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", ADMIN_SECRET)
 
 
 def get_default_data():
     return {
         "cities": [
-            {"name": "Варна", "fee": 0},
-            {"name": "Покровка", "fee": 300}
+            {"name": "Варна", "fee": 0, "service_ids": []},
+            {"name": "Покровка", "fee": 300, "service_ids": []}
         ],
         "min_order": 1000,
         "coefficient": 1.5,
@@ -86,15 +87,25 @@ def get_default_data():
             }
         ],
         "orders": [],
-        "schedule": {}
+        "schedule": {},
+        "service_templates": []
     }
 
 
 def migrate_data(data):
+    """Добавляет только недостающие поля. Ничего не сбрасывает и не перезаписывает."""
     changed = False
     if data.get("cities") and isinstance(data["cities"][0], str):
-        data["cities"] = [{"name": c, "fee": 0} for c in data["cities"]]
+        data["cities"] = [{"name": c, "fee": 0, "service_ids": []} for c in data["cities"]]
         changed = True
+    for c in data.get("cities", []):
+        if isinstance(c, dict):
+            if "service_ids" not in c:
+                c["service_ids"] = []
+                changed = True
+            if "fee" not in c:
+                c["fee"] = 0
+                changed = True
     if "coefficients" not in data:
         data["coefficients"] = get_default_data()["coefficients"]
         changed = True
@@ -109,6 +120,12 @@ def migrate_data(data):
         changed = True
     if "maxChatId" not in data:
         data["maxChatId"] = ""
+        changed = True
+    if "service_templates" not in data:
+        data["service_templates"] = []
+        changed = True
+    if "services" not in data:
+        data["services"] = get_default_data()["services"]
         changed = True
     if data.get("schedule"):
         new_sched = {}
@@ -131,7 +148,8 @@ def migrate_data(data):
         if "task_desc" not in o: o["task_desc"] = ""; changed = True
         if "unknown_volume" not in o: o["unknown_volume"] = False; changed = True
         if "travel_hour" not in o:
-            o["travel_hour"] = (o.get("end_hour", 8) < 23) and o.get("end_hour", 8) or None
+            eh = o.get("end_hour", 8)
+            o["travel_hour"] = eh if eh < 23 else None
             changed = True
     return changed, data
 
@@ -159,8 +177,8 @@ def save_data(data):
             os.makedirs(d, exist_ok=True)
         with open(DATA_FILE, 'w', encoding='utf-8') as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[save_data error] {e}")
 
 
 def send_max_notification(text):
@@ -170,9 +188,10 @@ def send_max_notification(text):
         chat_id = (data.get("maxChatId") or "").strip()
         if not token or not chat_id:
             return False
-        payload = json.dumps({"chat_id": chat_id, "text": text}).encode('utf-8')
+        url = f"{MAX_API_URL}?chat_id={chat_id}"
+        payload = json.dumps({"text": text}).encode('utf-8')
         req = urllib.request.Request(
-            MAX_API_URL,
+            url,
             data=payload,
             headers={
                 "Content-Type": "application/json",
@@ -180,13 +199,11 @@ def send_max_notification(text):
             },
             method="POST"
         )
-        try:
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                resp.read()
-            return True
-        except Exception:
-            return False
-    except Exception:
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            resp.read()
+        return True
+    except Exception as e:
+        print(f"[MAX notify error] {e}")
         return False
 
 
@@ -216,6 +233,11 @@ def format_order_message(order):
 
 def render_page(is_admin):
     return HTML_PAGE.replace("__IS_ADMIN__", "true" if is_admin else "false")
+
+
+def is_admin_request():
+    token = request.headers.get("X-Admin-Token", "")
+    return token == ADMIN_TOKEN
 
 
 @app.route('/')
@@ -256,11 +278,18 @@ def icon():
 
 @app.route('/api/data', methods=['GET'])
 def api_get_data():
-    return jsonify(load_data())
+    data = load_data()
+    if not is_admin_request():
+        # клиенту не отдаём заявки и токены
+        safe = {k: v for k, v in data.items() if k not in ("orders", "maxToken", "maxChatId")}
+        return jsonify(safe)
+    return jsonify(data)
 
 
 @app.route('/api/data', methods=['POST'])
 def api_post_data():
+    if not is_admin_request():
+        return jsonify({"error": "Forbidden"}), 403
     new_data = request.get_json()
     if not new_data:
         return jsonify({"error": "No data"}), 400
@@ -273,8 +302,35 @@ def api_post_data():
     return jsonify({"status": "ok"})
 
 
+@app.route('/api/order', methods=['POST'])
+def api_create_order():
+    """Клиентский эндпоинт: только создание заявки, без доступа к чужим данным."""
+    body = request.get_json() or {}
+    data = load_data()
+    city_name = body.get("city")
+    service_id = body.get("service_id")
+    city = next((c for c in data.get("cities", []) if c.get("name") == city_name), None)
+    if not city:
+        return jsonify({"error": "Неизвестное село"}), 400
+    allowed = city.get("service_ids") or []
+    if allowed and service_id not in allowed:
+        return jsonify({"error": "Услуга недоступна в этом селе"}), 400
+    orders = data.get("orders", [])
+    new_id = max([o.get("id", 0) for o in orders], default=0) + 1
+    order = body.get("order") or {}
+    order["id"] = new_id
+    order["number"] = new_id
+    orders.append(order)
+    data["orders"] = orders
+    save_data(data)
+    notify_async(format_order_message(order))
+    return jsonify({"status": "ok", "id": new_id, "number": new_id})
+
+
 @app.route('/api/test-max', methods=['POST'])
 def api_test_max():
+    if not is_admin_request():
+        return jsonify({"ok": False, "error": "Forbidden"}), 403
     body = request.get_json() or {}
     token = (body.get("token") or "").strip()
     chat_id = (body.get("chatId") or "").strip()
@@ -282,9 +338,10 @@ def api_test_max():
         return jsonify({"ok": False, "error": "Заполните токен и ID чата"}), 400
     text = "✅ Тестовое сообщение от приложения заказа услуг. Уведомления настроены!"
     try:
-        payload = json.dumps({"chat_id": chat_id, "text": text}).encode('utf-8')
+        url = f"{MAX_API_URL}?chat_id={chat_id}"
+        payload = json.dumps({"text": text}).encode('utf-8')
         req = urllib.request.Request(
-            MAX_API_URL,
+            url,
             data=payload,
             headers={
                 "Content-Type": "application/json",
@@ -296,6 +353,7 @@ def api_test_max():
             resp.read()
         return jsonify({"ok": True})
     except Exception as e:
+        print(f"[MAX test error] {e}")
         return jsonify({"ok": False, "error": str(e)}), 200
 
 
@@ -488,71 +546,24 @@ select:focus, input:focus, textarea:focus { border-color: var(--accent); }
   justify-content: center;
 }
 .slot:hover { transform: translateY(-1px); }
-.slot.busy {
-  background: var(--red-bg);
-  color: var(--red-text);
-  cursor: not-allowed;
-  opacity: 0.8;
-}
-.slot.selected {
-  background: var(--accent);
-  color: #fff;
-  border-color: var(--accent);
-}
-.slot.closed {
-  background: var(--red-bg);
-  color: var(--red-text);
-  cursor: not-allowed;
-  opacity: 0.75;
-}
-.slot.past {
-  background: var(--gray-bg);
-  color: var(--gray-text);
-  cursor: not-allowed;
-  opacity: 0.6;
-}
-.slot.booked {
-  background: var(--red-bg);
-  color: var(--red-text);
-  cursor: pointer;
-  opacity: 0.9;
-  border-color: var(--danger);
-}
-.slot.travel {
-  background: #FEF3C7;
-  color: #92400E;
-  cursor: pointer;
-  border-color: #F59E0B;
-  font-style: italic;
-}
-[data-theme="dark"] .slot.travel {
-  background: #78350F;
-  color: #FDE68A;
-  border-color: #F59E0B;
-}
+.slot.busy { background: var(--red-bg); color: var(--red-text); cursor: not-allowed; opacity: 0.8; }
+.slot.selected { background: var(--accent); color: #fff; border-color: var(--accent); }
+.slot.closed { background: var(--red-bg); color: var(--red-text); cursor: not-allowed; opacity: 0.75; }
+.slot.past { background: var(--gray-bg); color: var(--gray-text); cursor: not-allowed; opacity: 0.6; }
+.slot.booked { background: var(--red-bg); color: var(--red-text); cursor: pointer; opacity: 0.9; border-color: var(--danger); }
+.slot.travel { background: #FEF3C7; color: #92400E; cursor: pointer; border-color: #F59E0B; font-style: italic; }
+[data-theme="dark"] .slot.travel { background: #78350F; color: #FDE68A; border-color: #F59E0B; }
 .slot .badge {
-  position: absolute;
-  top: -5px;
-  right: -3px;
-  color: #fff;
-  font-size: 9px;
-  padding: 1px 5px;
-  border-radius: 6px;
-  font-weight: 700;
+  position: absolute; top: -5px; right: -3px; color: #fff;
+  font-size: 9px; padding: 1px 5px; border-radius: 6px; font-weight: 700;
 }
 .badge-yellow { background: #F59E0B; }
 .badge-orange { background: #EA580C; }
 .badge-purple { background: #7C3AED; }
 .badge-red { background: #DC2626; }
 .slot .sub {
-  font-size: 9px;
-  font-weight: 500;
-  opacity: 0.9;
-  margin-top: 1px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  max-width: 100%;
+  font-size: 9px; font-weight: 500; opacity: 0.9; margin-top: 1px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%;
 }
 .slot.busy .badge, .slot.closed .badge, .slot.past .badge { display: none; }
 .slot-closed-blue { background: #DBEAFE; color: #1E40AF; }
@@ -564,89 +575,46 @@ select:focus, input:focus, textarea:focus { border-color: var(--accent); }
 [data-theme="dark"] .slot-closed-gray { background: #334155; color: #CBD5E1; }
 [data-theme="dark"] .slot-closed-red { background: #7F1D1D; color: #FCA5A5; }
 .info-box {
-  background: var(--bg);
-  border-radius: 10px;
-  padding: 12px;
-  margin-top: 10px;
-  font-size: 14px;
-  border: 1px solid var(--border);
+  background: var(--bg); border-radius: 10px; padding: 12px;
+  margin-top: 10px; font-size: 14px; border: 1px solid var(--border);
 }
 .info-row {
-  display: flex;
-  justify-content: space-between;
-  padding: 4px 0;
-  font-size: 14px;
-  gap: 8px;
+  display: flex; justify-content: space-between; padding: 4px 0;
+  font-size: 14px; gap: 8px;
 }
 .info-row span:last-child { text-align: right; }
 .info-row.total {
-  font-weight: 700;
-  font-size: 16px;
-  border-top: 1px solid var(--border);
-  margin-top: 6px;
-  padding-top: 10px;
+  font-weight: 700; font-size: 16px; border-top: 1px solid var(--border);
+  margin-top: 6px; padding-top: 10px;
 }
 .hidden { display: none !important; }
 .admin-tabs {
-  display: flex;
-  gap: 6px;
-  overflow-x: auto;
-  padding-bottom: 4px;
-  margin-bottom: 14px;
-  -webkit-overflow-scrolling: touch;
+  display: flex; gap: 6px; overflow-x: auto; padding-bottom: 4px;
+  margin-bottom: 14px; -webkit-overflow-scrolling: touch;
 }
 .admin-tabs button {
-  white-space: nowrap;
-  padding: 9px 16px;
-  border-radius: 10px;
-  border: 1px solid var(--border);
-  background: var(--card);
-  color: var(--text-muted);
-  font-size: 14px;
-  font-weight: 600;
-  cursor: pointer;
-  flex-shrink: 0;
+  white-space: nowrap; padding: 9px 16px; border-radius: 10px;
+  border: 1px solid var(--border); background: var(--card);
+  color: var(--text-muted); font-size: 14px; font-weight: 600;
+  cursor: pointer; flex-shrink: 0;
 }
 .admin-tabs button.active {
-  background: var(--accent);
-  color: #fff;
-  border-color: var(--accent);
+  background: var(--accent); color: #fff; border-color: var(--accent);
 }
 .order-card {
-  background: var(--card);
-  border-radius: 12px;
-  padding: 14px;
-  margin-bottom: 12px;
-  border: 1px solid var(--border);
-  box-shadow: var(--shadow);
+  background: var(--card); border-radius: 12px; padding: 14px;
+  margin-bottom: 12px; border: 1px solid var(--border); box-shadow: var(--shadow);
 }
 .order-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  margin-bottom: 8px;
-  gap: 8px;
+  display: flex; justify-content: space-between; align-items: flex-start;
+  margin-bottom: 8px; gap: 8px;
 }
-.order-num {
-  font-weight: 700;
-  font-size: 16px;
-  color: var(--accent);
-}
-.order-date {
-  font-size: 12px;
-  color: var(--text-muted);
-  text-align: right;
-  line-height: 1.4;
-}
+.order-num { font-weight: 700; font-size: 16px; color: var(--accent); }
+.order-date { font-size: 12px; color: var(--text-muted); text-align: right; line-height: 1.4; }
 .order-line { font-size: 14px; margin-bottom: 4px; }
 .order-line b { font-weight: 600; }
-.order-actions {
-  display: flex; gap: 8px; margin-top: 10px;
-  align-items: center; flex-wrap: wrap;
-}
-.contact-btns {
-  display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap;
-}
+.order-actions { display: flex; gap: 8px; margin-top: 10px; align-items: center; flex-wrap: wrap; }
+.contact-btns { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
 .contact-btns a {
   display: inline-flex; align-items: center; gap: 4px;
   padding: 7px 11px; border-radius: 8px; text-decoration: none;
@@ -657,8 +625,7 @@ select:focus, input:focus, textarea:focus { border-color: var(--accent); }
 .contact-btns a.maps { background: #16A34A; }
 .status-badge {
   display: inline-block; padding: 3px 9px; border-radius: 6px;
-  font-size: 11px; font-weight: 700;
-  text-transform: uppercase; letter-spacing: 0.3px;
+  font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.3px;
 }
 .status-pending { background: #FEF3C7; color: #92400E; }
 .status-confirmed { background: #D1FAE5; color: #065F46; }
@@ -667,19 +634,13 @@ select:focus, input:focus, textarea:focus { border-color: var(--accent); }
 [data-theme="dark"] .status-confirmed { background: #064E3B; color: #6EE7B7; }
 [data-theme="dark"] .status-rejected { background: #7F1D1D; color: #FCA5A5; }
 .city-schedule { margin-bottom: 14px; }
-.city-head {
-  display: flex; align-items: center; gap: 8px; margin-bottom: 10px;
-}
+.city-head { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
 .city-head h4 { flex: 1; font-size: 15px; }
 .service-card {
   background: var(--card); border-radius: 12px; padding: 14px;
-  margin-bottom: 12px; border: 1px solid var(--border);
-  box-shadow: var(--shadow);
+  margin-bottom: 12px; border: 1px solid var(--border); box-shadow: var(--shadow);
 }
-.service-head {
-  display: flex; justify-content: space-between; align-items: center;
-  margin-bottom: 10px;
-}
+.service-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
 .service-head h4 { font-size: 15px; }
 .variant-row {
   display: grid; grid-template-columns: 1fr 80px 70px 70px 30px;
@@ -696,119 +657,90 @@ select:focus, input:focus, textarea:focus { border-color: var(--accent); }
   display: flex; align-items: center; justify-content: space-between;
   gap: 8px; padding: 9px 12px; background: var(--bg);
   border-radius: 9px; margin-bottom: 6px;
-  border: 1px solid var(--border); font-size: 14px;
+  border: 1px solid var(--border); font-size: 14px; flex-wrap: wrap;
 }
-.city-chip .city-name { flex: 1; }
-.city-chip input.fee-input {
-  width: 90px; padding: 6px 8px; font-size: 13px; border-radius: 8px;
-}
+.city-chip .city-name { flex: 1; min-width: 80px; }
+.city-chip input.fee-input { width: 90px; padding: 6px 8px; font-size: 13px; border-radius: 8px; }
 .city-chip .fee-suffix { font-size: 12px; color: var(--text-muted); }
 .city-chip button {
   background: var(--danger); color: #fff; border: none;
   border-radius: 6px; width: 24px; height: 24px;
   cursor: pointer; font-size: 14px; flex-shrink: 0;
 }
-.hours-grid {
-  display: grid; grid-template-columns: repeat(6, 1fr); gap: 5px;
+.city-chip button.svc-btn {
+  background: var(--accent); width: auto; padding: 4px 8px; font-size: 12px; height: auto;
 }
+.city-chip button.copy-btn {
+  background: var(--text-muted); width: auto; padding: 4px 8px; font-size: 12px; height: auto;
+}
+.hours-grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 5px; }
 .hour-btn {
-  padding: 8px 2px; border-radius: 8px;
-  border: 1px solid var(--border); background: var(--card);
-  color: var(--text); font-size: 12px; font-weight: 600;
+  padding: 8px 2px; border-radius: 8px; border: 1px solid var(--border);
+  background: var(--card); color: var(--text); font-size: 12px; font-weight: 600;
   cursor: pointer; text-align: center;
 }
-.hour-btn.active {
-  background: #F59E0B; color: #fff; border-color: #F59E0B;
-}
+.hour-btn.active { background: #F59E0B; color: #fff; border-color: #F59E0B; }
 .counter {
   display: flex; align-items: center; justify-content: center; gap: 12px;
-  background: var(--bg); border-radius: 10px; padding: 10px;
-  border: 1px solid var(--border);
+  background: var(--bg); border-radius: 10px; padding: 10px; border: 1px solid var(--border);
 }
 .counter button {
-  width: 40px; height: 40px; border-radius: 10px;
-  border: none; background: var(--accent); color: #fff;
-  font-size: 20px; font-weight: 700; cursor: pointer; line-height: 1;
+  width: 40px; height: 40px; border-radius: 10px; border: none;
+  background: var(--accent); color: #fff; font-size: 20px; font-weight: 700;
+  cursor: pointer; line-height: 1;
 }
-.counter button:disabled {
-  background: var(--gray-bg); color: var(--gray-text);
-  cursor: not-allowed; opacity: 0.6;
-}
-.counter .val {
-  font-size: 18px; font-weight: 700; min-width: 60px; text-align: center;
-}
+.counter button:disabled { background: var(--gray-bg); color: var(--gray-text); cursor: not-allowed; opacity: 0.6; }
+.counter .val { font-size: 18px; font-weight: 700; min-width: 60px; text-align: center; }
 .toggle-label {
-  display: flex; align-items: center; gap: 8px;
-  padding: 10px 12px; background: var(--bg); border-radius: 10px;
-  border: 1px solid var(--border); cursor: pointer;
-  font-size: 14px; margin-bottom: 12px; user-select: none;
+  display: flex; align-items: center; gap: 8px; padding: 10px 12px;
+  background: var(--bg); border-radius: 10px; border: 1px solid var(--border);
+  cursor: pointer; font-size: 14px; margin-bottom: 12px; user-select: none;
 }
 .toggle-label input { width: 18px; height: 18px; flex-shrink: 0; }
-.photo-btns {
-  display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap;
-}
+.photo-btns { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
 .photo-btns button {
-  flex: 1; min-width: 130px; padding: 10px 12px;
-  border-radius: 10px; border: 1px solid var(--border);
-  background: var(--card); color: var(--text);
+  flex: 1; min-width: 130px; padding: 10px 12px; border-radius: 10px;
+  border: 1px solid var(--border); background: var(--card); color: var(--text);
   font-size: 14px; font-weight: 600; cursor: pointer;
 }
-.thumbs-grid {
-  display: grid; grid-template-columns: repeat(5, 1fr);
-  gap: 6px; margin-top: 10px;
-}
+.thumbs-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; margin-top: 10px; }
 .thumb {
-  position: relative; aspect-ratio: 1; border-radius: 8px;
-  overflow: hidden; border: 1px solid var(--border); background: var(--bg);
+  position: relative; aspect-ratio: 1; border-radius: 8px; overflow: hidden;
+  border: 1px solid var(--border); background: var(--bg);
 }
-.thumb img {
-  width: 100%; height: 100%; object-fit: cover; display: block; cursor: pointer;
-}
+.thumb img { width: 100%; height: 100%; object-fit: cover; display: block; cursor: pointer; }
 .thumb .del {
-  position: absolute; top: 2px; right: 2px;
-  width: 20px; height: 20px; border-radius: 50%;
-  background: rgba(0,0,0,0.65); color: #fff; border: none;
-  font-size: 13px; line-height: 1; cursor: pointer;
-  display: flex; align-items: center; justify-content: center;
+  position: absolute; top: 2px; right: 2px; width: 20px; height: 20px;
+  border-radius: 50%; background: rgba(0,0,0,0.65); color: #fff; border: none;
+  font-size: 13px; line-height: 1; cursor: pointer; display: flex;
+  align-items: center; justify-content: center;
 }
-.admin-photos {
-  display: grid; grid-template-columns: repeat(4, 1fr);
-  gap: 6px; margin-top: 8px;
-}
+.admin-photos { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-top: 8px; }
 .admin-photos .thumb img { cursor: zoom-in; }
 .lightbox {
-  position: fixed; inset: 0; background: rgba(0,0,0,0.9);
-  z-index: 1000; display: flex; align-items: center; justify-content: center;
-  padding: 20px; cursor: zoom-out;
+  position: fixed; inset: 0; background: rgba(0,0,0,0.9); z-index: 1000;
+  display: flex; align-items: center; justify-content: center; padding: 20px; cursor: zoom-out;
 }
 .lightbox img { max-width: 100%; max-height: 100%; object-fit: contain; }
 .modal-bg {
-  position: fixed; inset: 0; background: rgba(0,0,0,0.6);
-  z-index: 999; display: flex; align-items: center; justify-content: center;
+  position: fixed; inset: 0; background: rgba(0,0,0,0.6); z-index: 999;
+  display: flex; align-items: center; justify-content: center;
   padding: 16px; overflow-y: auto;
 }
 .modal {
-  background: var(--card); border-radius: 14px;
-  padding: 18px; max-width: 500px; width: 100%;
-  max-height: 90vh; overflow-y: auto;
+  background: var(--card); border-radius: 14px; padding: 18px;
+  max-width: 500px; width: 100%; max-height: 90vh; overflow-y: auto;
   border: 1px solid var(--border);
 }
 .modal h3 { font-size: 16px; margin-bottom: 12px; }
-.day-picker {
-  display: flex; gap: 4px; margin-bottom: 8px; flex-wrap: wrap;
-}
+.day-picker { display: flex; gap: 4px; margin-bottom: 8px; flex-wrap: wrap; }
 .day-picker button {
-  padding: 6px 10px; border-radius: 8px;
-  border: 1px solid var(--border); background: var(--card);
-  color: var(--text); font-size: 12px; font-weight: 600;
+  padding: 6px 10px; border-radius: 8px; border: 1px solid var(--border);
+  background: var(--card); color: var(--text); font-size: 12px; font-weight: 600;
   cursor: pointer; flex: 1; min-width: 40px;
 }
-.day-picker button.active {
-  background: var(--accent); color: #fff; border-color: var(--accent);
-}
-.color-pick {
-  display: flex; gap: 6px; flex-wrap: wrap; margin-top: 4px;
-}
+.day-picker button.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+.color-pick { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 4px; }
 .color-pick button {
   width: 32px; height: 32px; border-radius: 8px; border: 2px solid transparent;
   cursor: pointer; padding: 0;
@@ -824,67 +756,36 @@ select:focus, input:focus, textarea:focus { border-color: var(--accent); }
   border: 1px solid var(--border); border-radius: 10px;
   padding: 12px; margin-bottom: 10px; background: var(--bg);
 }
-.coef-card .head {
-  display: flex; gap: 8px; align-items: center; margin-bottom: 8px;
-}
+.coef-card .head { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; }
 .coef-card .head input.name { flex: 1; }
 .coef-card .head input.mult { width: 70px; }
 .coef-card .head button {
   background: var(--danger); color: #fff; border: none;
-  border-radius: 6px; width: 24px; height: 24px;
-  cursor: pointer; font-size: 14px;
+  border-radius: 6px; width: 24px; height: 24px; cursor: pointer; font-size: 14px;
 }
-.coef-card .sub-label {
-  font-size: 12px; color: var(--text-muted); margin-top: 8px; margin-bottom: 4px;
-}
+.coef-card .sub-label { font-size: 12px; color: var(--text-muted); margin-top: 8px; margin-bottom: 4px; }
 .status-card {
   border: 1px solid var(--border); border-radius: 10px;
   padding: 12px; margin-bottom: 10px; background: var(--bg);
 }
-.status-card .head {
-  display: flex; gap: 8px; align-items: center; margin-bottom: 8px;
-}
+.status-card .head { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; }
 .status-card .head input { flex: 1; }
 .status-card .head button {
   background: var(--danger); color: #fff; border: none;
-  border-radius: 6px; width: 24px; height: 24px;
-  cursor: pointer; font-size: 14px;
+  border-radius: 6px; width: 24px; height: 24px; cursor: pointer; font-size: 14px;
 }
 .success-card {
-  background: var(--card);
-  border-radius: 16px;
-  padding: 24px 18px;
-  border: 2px solid var(--green);
-  text-align: center;
-  margin-bottom: 14px;
+  background: var(--card); border-radius: 16px; padding: 24px 18px;
+  border: 2px solid var(--green); text-align: center; margin-bottom: 14px;
 }
-.success-card h2 {
-  font-size: 22px;
-  margin-bottom: 12px;
-  color: var(--green-text);
-}
-.success-icon {
-  font-size: 56px;
-  margin-bottom: 8px;
-}
+.success-card h2 { font-size: 22px; margin-bottom: 12px; color: var(--green-text); }
+.success-icon { font-size: 56px; margin-bottom: 8px; }
 .success-details {
-  text-align: left;
-  background: var(--bg);
-  border-radius: 12px;
-  padding: 14px;
-  margin: 16px 0;
-  border: 1px solid var(--border);
-  font-size: 14px;
+  text-align: left; background: var(--bg); border-radius: 12px;
+  padding: 14px; margin: 16px 0; border: 1px solid var(--border); font-size: 14px;
 }
-.success-details .row-item {
-  padding: 5px 0;
-  display: flex;
-  justify-content: space-between;
-  gap: 8px;
-}
-.success-details .row-item b {
-  text-align: right;
-}
+.success-details .row-item { padding: 5px 0; display: flex; justify-content: space-between; gap: 8px; }
+.success-details .row-item b { text-align: right; }
 @media (max-width: 480px) {
   .variant-row { grid-template-columns: 1fr 60px 55px 55px 26px; gap: 4px; }
   .variant-row input, .variant-row select { font-size: 12px; padding: 6px 4px; }
@@ -908,6 +809,8 @@ select:focus, input:focus, textarea:focus { border-color: var(--accent); }
 
 <script>
 const IS_ADMIN = __IS_ADMIN__;
+const ADMIN_TOKEN = localStorage.getItem('adminToken') || '';
+
 let DATA = null;
 let THEME = localStorage.getItem('theme') || 'light';
 let CLIENT = {
@@ -920,7 +823,8 @@ let CLIENT = {
 let SUCCESS_ORDER = null;
 let ADMIN = {
   tab: 'orders', scheduleDate: '', serviceNewName: '',
-  weeklyDay: 0, maxToken: '', maxChatId: ''
+  weeklyDay: 0, maxToken: '', maxChatId: '',
+  copyBuffer: null
 };
 let MOVE_ORDER = null;
 
@@ -942,9 +846,7 @@ function tomorrowStr() {
   const d = new Date(); d.setDate(d.getDate() + 1);
   return d.toISOString().split('T')[0];
 }
-function todayStr() {
-  return new Date().toISOString().split('T')[0];
-}
+function todayStr() { return new Date().toISOString().split('T')[0]; }
 function fmtDate(s) {
   if (!s) return '';
   const [y, m, d] = s.split('-');
@@ -952,8 +854,7 @@ function fmtDate(s) {
 }
 function dayOfWeek(dateStr) {
   const [y, m, d] = dateStr.split('-').map(Number);
-  const dt = new Date(y, m - 1, d);
-  return dt.getDay();
+  return new Date(y, m - 1, d).getDay();
 }
 function escapeHtml(s) {
   return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -961,7 +862,9 @@ function escapeHtml(s) {
 function phoneDigits(p) { return (p || '').replace(/\D/g, ''); }
 
 async function loadData() {
-  const res = await fetch('/api/data');
+  const res = await fetch('/api/data', {
+    headers: IS_ADMIN ? {'X-Admin-Token': ADMIN_TOKEN} : {}
+  });
   const d = await res.json();
   d.coefficients = d.coefficients || [];
   d.slot_statuses = d.slot_statuses || [];
@@ -970,6 +873,7 @@ async function loadData() {
   d.orders = d.orders || [];
   d.services = d.services || [];
   d.schedule = d.schedule || {};
+  d.service_templates = d.service_templates || [];
   d.maxToken = d.maxToken || "";
   d.maxChatId = d.maxChatId || "";
   DATA = d;
@@ -979,9 +883,21 @@ async function loadData() {
 async function saveData() {
   await fetch('/api/data', {
     method: 'POST',
-    headers: {'Content-Type': 'application/json'},
+    headers: {'Content-Type': 'application/json', 'X-Admin-Token': ADMIN_TOKEN},
     body: JSON.stringify(DATA)
   });
+}
+async function submitOrderApi(order) {
+  const res = await fetch('/api/order', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({
+      city: order.city,
+      service_id: order.service_id,
+      order: order
+    })
+  });
+  return await res.json();
 }
 
 function getService(id) { return DATA.services.find(s => s.id === id); }
@@ -990,9 +906,15 @@ function getVariant(sid, vid) {
   return s ? s.variants.find(v => v.id === vid) : null;
 }
 function getCityObj(name) {
-  return DATA.cities.find(c => c.name === name) || {name: name, fee: 0};
+  return DATA.cities.find(c => c.name === name) || {name: name, fee: 0, service_ids: []};
 }
 function getCityFee(name) { return getCityObj(name).fee || 0; }
+function getAvailableServices(cityName) {
+  const city = getCityObj(cityName);
+  const ids = city.service_ids || [];
+  if (!ids.length) return DATA.services;
+  return DATA.services.filter(s => ids.includes(s.id));
+}
 function unitLabel(u) {
   return { m3: '₽/м³', m2: '₽/м²', h: '₽/ч', sht: '₽/шт' }[u] || u;
 }
@@ -1024,7 +946,6 @@ function calcHours() {
   const norm = v.norm || 1;
   return Math.max(1, Math.ceil(vol / norm));
 }
-
 function coefficientFor(hour, day) {
   const coefs = DATA.coefficients || [];
   for (const c of coefs) {
@@ -1038,11 +959,9 @@ function multiplierFor(hour, day) {
   const c = coefficientFor(hour, day);
   return c ? (parseFloat(c.multiplier) || 1) : 1;
 }
-
 function getSlotStatusById(id) {
   return (DATA.slot_statuses || []).find(s => s.id === id);
 }
-
 function getDaySlots(date) {
   const day = dayOfWeek(date);
   const result = {};
@@ -1220,15 +1139,8 @@ async function handlePhotos(fileList) {
   renderClient();
 }
 function removePhoto(idx) { CLIENT.photos.splice(idx, 1); renderClient(); }
-function triggerCamera() {
-  const el = document.getElementById('cameraInput');
-  if (el) el.click();
-}
-function triggerGallery() {
-  const el = document.getElementById('galleryInput');
-  if (el) el.click();
-}
-
+function triggerCamera() { const el = document.getElementById('cameraInput'); if (el) el.click(); }
+function triggerGallery() { const el = document.getElementById('galleryInput'); if (el) el.click(); }
 function openLightbox(src) {
   const lb = document.createElement('div');
   lb.className = 'lightbox';
@@ -1264,21 +1176,9 @@ function handleCityChange(val) {
   CLIENT.selectedHours = [];
   renderClient();
 }
-function handleAreaChange(val) {
-  CLIENT.area = parseFloat(val) || 0;
-  CLIENT.startHour = null;
-  renderClient();
-}
-function handleThicknessChange(val) {
-  CLIENT.thickness = parseFloat(val) || 0;
-  CLIENT.startHour = null;
-  renderClient();
-}
-function handleQtyChange(val) {
-  CLIENT.qty = parseFloat(val) || 1;
-  CLIENT.startHour = null;
-  renderClient();
-}
+function handleAreaChange(val) { CLIENT.area = parseFloat(val) || 0; CLIENT.startHour = null; renderClient(); }
+function handleThicknessChange(val) { CLIENT.thickness = parseFloat(val) || 0; CLIENT.startHour = null; renderClient(); }
+function handleQtyChange(val) { CLIENT.qty = parseFloat(val) || 1; CLIENT.startHour = null; renderClient(); }
 function handleUnknownVolumeChange(checked) {
   CLIENT.unknownVolume = checked;
   CLIENT.startHour = null;
@@ -1335,10 +1235,7 @@ function renderSlotHtml(h, slots, selectedArr, day, options) {
       cls += ' closed';
       if (st.statusId) {
         const s = getSlotStatusById(st.statusId);
-        if (s) {
-          cls += ' slot-closed-' + s.color;
-          sub = s.label;
-        }
+        if (s) { cls += ' slot-closed-' + s.color; sub = s.label; }
       }
     }
     if (st.type === 'past') cls += ' past';
@@ -1378,13 +1275,16 @@ function renderSlotHtml(h, slots, selectedArr, day, options) {
 
 function renderClient() {
   if (!DATA) return;
-  if (SUCCESS_ORDER) {
-    renderSuccessScreen();
-    return;
-  }
+  if (SUCCESS_ORDER) { renderSuccessScreen(); return; }
   if (!CLIENT.city) CLIENT.city = DATA.cities[0]?.name || '';
   if (!CLIENT.date) CLIENT.date = tomorrowStr();
-  if (!CLIENT.serviceId) CLIENT.serviceId = DATA.services[0]?.id || '';
+  const avail = getAvailableServices(CLIENT.city);
+  if (!avail.some(s => s.id === CLIENT.serviceId)) {
+    CLIENT.serviceId = avail[0]?.id || '';
+    CLIENT.variantId = getService(CLIENT.serviceId)?.variants[0]?.id || '';
+    CLIENT.startHour = null;
+    CLIENT.selectedHours = [];
+  }
   if (!CLIENT.variantId) CLIENT.variantId = getService(CLIENT.serviceId)?.variants[0]?.id || '';
 
   const v = getVariant(CLIENT.serviceId, CLIENT.variantId);
@@ -1401,7 +1301,7 @@ function renderClient() {
   });
   html += '</select></div>';
   html += '<div class="field"><label>Категория услуги</label><select id="selService" onchange="handleServiceChange(this.value)">';
-  DATA.services.forEach(s => {
+  avail.forEach(s => {
     html += `<option value="${s.id}" ${s.id === CLIENT.serviceId ? 'selected' : ''}>${escapeHtml(s.name)}</option>`;
   });
   html += '</select></div>';
@@ -1597,9 +1497,7 @@ function copyOrderToClipboard() {
         btn.textContent = '✅ Скопировано в буфер';
         setTimeout(() => { if (btn) btn.textContent = '📋 Скопировать данные заявки'; }, 2000);
       }
-    }).catch(() => {
-      alert('Не удалось скопировать. Текст:\n\n' + text);
-    });
+    }).catch(() => { alert('Не удалось скопировать. Текст:\n\n' + text); });
   } else {
     alert('Текст заказа:\n\n' + text);
   }
@@ -1626,13 +1524,11 @@ async function submitOrder() {
     if (calcVolume() <= 0) { alert('Укажите объём или включите «Не знаю точный объём»'); return; }
   }
   if (isCustomTask() && (!CLIENT.taskDesc || !CLIENT.taskDesc.trim())) {
-    alert('Опишите задачу');
-    return;
+    alert('Опишите задачу'); return;
   }
   const service = getService(CLIENT.serviceId);
   const calc = calcTotal();
   const hours = calc.hours;
-  const newId = DATA.orders.length ? Math.max(...DATA.orders.map(o => o.id)) + 1 : 1;
 
   let detailsText;
   if (isUnknownVolumeMode()) {
@@ -1653,7 +1549,6 @@ async function submitOrder() {
   const travelHour = endHour < 23 ? endHour : null;
 
   const order = {
-    id: newId, number: newId,
     city: CLIENT.city, city_fee: calc.fee,
     service_id: CLIENT.serviceId, variant_id: CLIENT.variantId,
     service_name: service.name, variant_name: v.name,
@@ -1669,10 +1564,17 @@ async function submitOrder() {
     total: calc.total, details: detailsText,
     created: new Date().toISOString()
   };
-  DATA.orders.push(order);
-  await saveData();
-  SUCCESS_ORDER = order;
-  renderClient();
+  try {
+    const resp = await submitOrderApi(order);
+    if (resp.error) { alert('Ошибка: ' + resp.error); return; }
+    order.id = resp.id;
+    order.number = resp.number;
+    DATA.orders.push(order);
+    SUCCESS_ORDER = order;
+    renderClient();
+  } catch (e) {
+    alert('Ошибка сети: ' + e.message);
+  }
 }
 
 function renderAdmin() {
@@ -1692,24 +1594,19 @@ function renderAdmin() {
   document.getElementById('adminView').innerHTML = html;
 }
 
-function switchAdminTab(t) {
-  ADMIN.tab = t;
-  renderAdmin();
-}
+function switchAdminTab(t) { ADMIN.tab = t; renderAdmin(); }
 
 function maxLink(phone) {
   let digits = phoneDigits(phone);
   if (digits.length === 11 && digits[0] === '8') digits = '7' + digits.slice(1);
   return 'https://max.ru/' + digits;
 }
-
 function mapsLink(order) {
   const parts = [order.city || '', order.address || ''].filter(x => x && x.trim());
   const q = parts.join(', ');
   if (!q) return '';
   return 'https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent(q);
 }
-
 function statusBadge(status) {
   if (status === 'pending') return '<span class="status-badge status-pending">На проверке</span>';
   if (status === 'confirmed') return '<span class="status-badge status-confirmed">Подтверждена</span>';
@@ -1788,7 +1685,6 @@ async function confirmOrder(id) {
   await saveData();
   renderAdmin();
 }
-
 async function rejectOrder(id) {
   if (!confirm('Вы уверены, что хотите отклонить и удалить эту заявку? Выбранные часы снова станут свободными.')) return;
   DATA.orders = DATA.orders.filter(o => o.id !== id);
@@ -1814,11 +1710,7 @@ function renderAdminSchedule() {
   html += `</div></div>`;
   return html;
 }
-
-function handleScheduleDateChange(val) {
-  ADMIN.scheduleDate = val;
-  renderAdmin();
-}
+function handleScheduleDateChange(val) { ADMIN.scheduleDate = val; renderAdmin(); }
 
 async function toggleSlot(hour) {
   const dateKey = ADMIN.scheduleDate;
@@ -1834,7 +1726,6 @@ async function toggleSlot(hour) {
   await saveData();
   renderAdmin();
 }
-
 async function openAll() {
   const dateKey = ADMIN.scheduleDate;
   if (!DATA.schedule) DATA.schedule = {};
@@ -1865,7 +1756,6 @@ function openSlotStatusMenu(hour) {
   html += '</div></div>';
   document.getElementById('modalRoot').innerHTML = html;
 }
-
 async function applySlotStatus(hour, statusId) {
   const dateKey = ADMIN.scheduleDate;
   if (!DATA.schedule) DATA.schedule = {};
@@ -1876,7 +1766,6 @@ async function applySlotStatus(hour, statusId) {
   closeModal();
   renderAdmin();
 }
-
 async function removeSlotStatus(hour) {
   const dateKey = ADMIN.scheduleDate;
   if (DATA.schedule && DATA.schedule[dateKey]) {
@@ -1887,7 +1776,6 @@ async function removeSlotStatus(hour) {
   closeModal();
   renderAdmin();
 }
-
 function closeModal(e) {
   if (e && e.target !== e.currentTarget) return;
   document.getElementById('modalRoot').innerHTML = '';
@@ -1899,7 +1787,6 @@ function openMoveOrder(orderId) {
   MOVE_ORDER = {orderId: orderId, date: o.date, city: o.city, startHour: o.start_hour};
   renderMoveModal();
 }
-
 function renderMoveModal() {
   if (!MOVE_ORDER) return;
   const o = DATA.orders.find(x => x.id === MOVE_ORDER.orderId);
@@ -1907,7 +1794,6 @@ function renderMoveModal() {
   const slots = getDaySlots(MOVE_ORDER.date);
   const day = dayOfWeek(MOVE_ORDER.date);
   const needed = o.hours;
-
   let html = '<div class="modal-bg" onclick="closeModal(event)"><div class="modal" onclick="event.stopPropagation()">';
   html += `<h3>Перенос заявки #${o.number}</h3>`;
   html += '<div class="field"><label>Новая дата</label>';
@@ -1933,14 +1819,12 @@ function renderMoveModal() {
     }
   }
   html += '</div></div>';
-
   html += '<div style="display:flex;gap:8px;margin-top:12px;">';
   html += `<button class="btn" style="flex:1;" onclick="saveMove()" ${MOVE_ORDER.startHour === null ? 'disabled' : ''}>Сохранить перенос</button>`;
   html += `<button class="btn btn-outline" style="flex:1;" onclick="closeModal()">Отмена</button>`;
   html += '</div></div></div>';
   document.getElementById('modalRoot').innerHTML = html;
 }
-
 function findContiguousFreeExcluding(slots, start, n, excludeOrderId) {
   if (start < 5 || start + n - 1 > 23) return false;
   for (let i = 0; i < n; i++) {
@@ -1950,21 +1834,9 @@ function findContiguousFreeExcluding(slots, start, n, excludeOrderId) {
   }
   return true;
 }
-
-function handleMoveDateChange(val) {
-  MOVE_ORDER.date = val;
-  MOVE_ORDER.startHour = null;
-  renderMoveModal();
-}
-function handleMoveCityChange(val) {
-  MOVE_ORDER.city = val;
-  MOVE_ORDER.startHour = null;
-  renderMoveModal();
-}
-function pickMoveHour(h) {
-  MOVE_ORDER.startHour = h;
-  renderMoveModal();
-}
+function handleMoveDateChange(val) { MOVE_ORDER.date = val; MOVE_ORDER.startHour = null; renderMoveModal(); }
+function handleMoveCityChange(val) { MOVE_ORDER.city = val; MOVE_ORDER.startHour = null; renderMoveModal(); }
+function pickMoveHour(h) { MOVE_ORDER.startHour = h; renderMoveModal(); }
 
 async function saveMove() {
   if (!MOVE_ORDER || MOVE_ORDER.startHour === null) return;
@@ -1972,7 +1844,6 @@ async function saveMove() {
   if (!o) return;
   const day = dayOfWeek(MOVE_ORDER.date);
   const hours = o.hours;
-
   let coefSum = 0;
   let coefInfo = '';
   let usedCoef = null;
@@ -1983,7 +1854,6 @@ async function saveMove() {
     if (m > 1 && !usedCoef) usedCoef = coefficientFor(h, day);
   }
   if (usedCoef) coefInfo = usedCoef.name + ' ×' + usedCoef.multiplier;
-
   const v = getVariant(o.service_id, o.variant_id);
   let base = 0;
   if (v) {
@@ -2010,7 +1880,6 @@ async function saveMove() {
   if (DATA.min_order > 0 && subtotal < DATA.min_order) subtotal = DATA.min_order;
   const cityFee = getCityFee(MOVE_ORDER.city);
   const newTotal = Math.round(subtotal) + cityFee;
-
   o.date = MOVE_ORDER.date;
   o.city = MOVE_ORDER.city;
   o.city_fee = cityFee;
@@ -2018,7 +1887,6 @@ async function saveMove() {
   o.end_hour = MOVE_ORDER.startHour + hours;
   o.travel_hour = (o.end_hour < 23) ? o.end_hour : null;
   o.total = newTotal;
-
   let detailsText;
   if (o.unknown_volume) {
     detailsText = `Объём не указан (оценка на месте, бронь ${hours} ч.) — ${newTotal} ₽`;
@@ -2033,7 +1901,6 @@ async function saveMove() {
   }
   if (cityFee > 0) detailsText += ` + выезд ${o.city} ${cityFee} ₽`;
   o.details = detailsText;
-
   await saveData();
   MOVE_ORDER = null;
   closeModal();
@@ -2091,7 +1958,11 @@ async function addService() {
 }
 async function deleteService(si) {
   if (!confirm('Удалить услугу?')) return;
+  const id = DATA.services[si].id;
   DATA.services.splice(si, 1);
+  DATA.cities.forEach(c => {
+    if (c.service_ids) c.service_ids = c.service_ids.filter(x => x !== id);
+  });
   await saveData();
   renderAdmin();
 }
@@ -2128,10 +1999,14 @@ function renderAdminSettings() {
       <button class="btn" onclick="addCity()">+</button>
     </div>`;
   DATA.cities.forEach((c, i) => {
+    const ids = c.service_ids || [];
+    const label = ids.length ? `${ids.length} услуг` : 'все услуги';
     html += `<div class="city-chip">
       <span class="city-name">${escapeHtml(c.name)}</span>
       <input type="number" class="fee-input" value="${c.fee}" onchange="updateCityFee(${i}, this.value)">
       <span class="fee-suffix">₽</span>
+      <button class="svc-btn" onclick="openCityServicesModal(${i})">🛠 ${label}</button>
+      <button class="copy-btn" onclick="copyCityServices(${i})">📋 Копировать</button>
       <button onclick="deleteCity(${i})">×</button>
     </div>`;
   });
@@ -2250,7 +2125,6 @@ async function handleMinOrderChange(val) {
   await saveData();
   renderAdmin();
 }
-
 async function handleMaxTokenChange(val) {
   DATA.maxToken = val;
   await saveData();
@@ -2260,13 +2134,15 @@ async function handleMaxChatIdChange(val) {
   await saveData();
 }
 async function testMaxNotification() {
-  const token = (DATA.maxToken || '').trim();
-  const chatId = (DATA.maxChatId || '').trim();
+  const tokenEl = document.getElementById('inpMaxToken');
+  const chatEl = document.getElementById('inpMaxChatId');
+  const token = (tokenEl ? tokenEl.value : DATA.maxToken || '').trim();
+  const chatId = (chatEl ? chatEl.value : DATA.maxChatId || '').trim();
   if (!token || !chatId) { alert('Заполните токен и ID чата'); return; }
   try {
     const res = await fetch('/api/test-max', {
       method: 'POST',
-      headers: {'Content-Type': 'application/json'},
+      headers: {'Content-Type': 'application/json', 'X-Admin-Token': ADMIN_TOKEN},
       body: JSON.stringify({token: token, chatId: chatId})
     });
     const j = await res.json();
@@ -2284,7 +2160,7 @@ async function addCity() {
   const name = nameEl.value.trim();
   const fee = parseFloat(feeEl.value) || 0;
   if (!name || DATA.cities.some(c => c.name === name)) return;
-  DATA.cities.push({name: name, fee: fee});
+  DATA.cities.push({name: name, fee: fee, service_ids: []});
   await saveData();
   renderAdmin();
 }
@@ -2298,6 +2174,58 @@ async function deleteCity(i) {
   DATA.cities.splice(i, 1);
   await saveData();
   renderAdmin();
+}
+
+/* ===== Услуги для города ===== */
+function openCityServicesModal(ci) {
+  const city = DATA.cities[ci];
+  if (!city) return;
+  const selected = new Set(city.service_ids || []);
+  let html = '<div class="modal-bg" onclick="closeModal(event)"><div class="modal" onclick="event.stopPropagation()">';
+  html += `<h3>Услуги для «${escapeHtml(city.name)}»</h3>`;
+  html += '<div style="font-size:12px;color:var(--text-muted);margin-bottom:8px;">Если ничего не выбрано — доступны все услуги.</div>';
+
+  if (ADMIN.copyBuffer) {
+    html += `<button class="btn btn-sm" style="width:100%;margin-bottom:10px;" onclick="pasteCityServices(${ci})">📋 Вставить набор: ${escapeHtml(ADMIN.copyBuffer.fromName)}</button>`;
+  }
+
+  html += '<div style="display:flex;flex-direction:column;gap:6px;margin-bottom:12px;">';
+  DATA.services.forEach(s => {
+    const checked = selected.has(s.id);
+    html += `<label class="toggle-label" style="margin-bottom:0;">
+      <input type="checkbox" ${checked ? 'checked' : ''} onchange="toggleCityService(${ci}, '${s.id}', this.checked)">
+      <span>${escapeHtml(s.name)}</span>
+    </label>`;
+  });
+  html += '</div>';
+  html += `<button class="btn" style="width:100%;" onclick="closeModal()">Готово</button>`;
+  html += '</div></div>';
+  document.getElementById('modalRoot').innerHTML = html;
+}
+async function toggleCityService(ci, serviceId, checked) {
+  const city = DATA.cities[ci];
+  if (!city.service_ids) city.service_ids = [];
+  const idx = city.service_ids.indexOf(serviceId);
+  if (checked && idx < 0) city.service_ids.push(serviceId);
+  if (!checked && idx >= 0) city.service_ids.splice(idx, 1);
+  await saveData();
+  openCityServicesModal(ci);
+}
+function copyCityServices(ci) {
+  const city = DATA.cities[ci];
+  if (!city) return;
+  ADMIN.copyBuffer = {
+    fromName: city.name,
+    service_ids: (city.service_ids || []).slice()
+  };
+  alert(`Набор услуг из «${city.name}» скопирован. Откройте другой город → «🛠» и нажмите «Вставить набор».`);
+}
+async function pasteCityServices(ci) {
+  const city = DATA.cities[ci];
+  if (!city || !ADMIN.copyBuffer) return;
+  city.service_ids = ADMIN.copyBuffer.service_ids.slice();
+  await saveData();
+  openCityServicesModal(ci);
 }
 
 async function addCoefficient() {
@@ -2390,11 +2318,7 @@ async function deleteStatus(si) {
   renderAdmin();
 }
 
-function selectWeeklyDay(dn) {
-  ADMIN.weeklyDay = dn;
-  renderAdmin();
-}
-
+function selectWeeklyDay(dn) { ADMIN.weeklyDay = dn; renderAdmin(); }
 async function toggleWeeklyHour(h) {
   const wkKey = 'd' + ADMIN.weeklyDay;
   if (!DATA.weekly_schedule) DATA.weekly_schedule = {};
@@ -2409,7 +2333,6 @@ async function toggleWeeklyHour(h) {
   await saveData();
   renderAdmin();
 }
-
 async function clearWeeklyDay() {
   const wkKey = 'd' + ADMIN.weeklyDay;
   if (!DATA.weekly_schedule) DATA.weekly_schedule = {};
@@ -2426,7 +2349,7 @@ async function resetData() {
 }
 function getDefaultData() {
   return {
-    "cities": [{"name": "Варна", "fee": 0}, {"name": "Покровка", "fee": 300}],
+    "cities": [{"name": "Варна", "fee": 0, "service_ids": []}, {"name": "Покровка", "fee": 300, "service_ids": []}],
     "min_order": 1000,
     "coefficient": 1.5,
     "night_hours": [5, 6, 20, 21, 22, 23],
@@ -2462,7 +2385,8 @@ function getDefaultData() {
       ]}
     ],
     "orders": [],
-    "schedule": {}
+    "schedule": {},
+    "service_templates": []
   };
 }
 
