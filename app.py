@@ -237,8 +237,6 @@ def check_order_conflicts(data, date, start_hour, end_hour, exclude_id=None):
         for h in range(start_hour, end_hour):
             if sc.get(h) == 'closed' or (isinstance(sc.get(h), dict) and sc.get(h).get('statusId')):
                 return f"Час {h}:00 закрыт в расписании"
-    if date in (data.get("city_schedule") or {}):
-        pass
     for o in data.get("orders", []):
         if exclude_id is not None and o.get("id") == exclude_id: continue
         if o.get("date") != date or not o.get("active", True): continue
@@ -584,6 +582,47 @@ def api_stats():
     })
 
 
+@app.route('/api/settings/export', methods=['GET'])
+def api_settings_export():
+    if not is_admin_request():
+        return jsonify({"error": "Forbidden"}), 403
+    data = load_data()
+    export = {
+        "cities": data.get("cities", []),
+        "services": data.get("services", []),
+        "coefficients": data.get("coefficients", []),
+        "date_coefficients": data.get("date_coefficients", []),
+        "slot_statuses": data.get("slot_statuses", []),
+        "weekly_schedule": data.get("weekly_schedule", {}),
+        "city_schedule": data.get("city_schedule", {}),
+        "settings": data.get("settings", {}),
+        "min_order": data.get("min_order", 0)
+    }
+    return jsonify(export)
+
+
+@app.route('/api/settings/import', methods=['POST'])
+def api_settings_import():
+    if not is_admin_request():
+        return jsonify({"error": "Forbidden"}), 403
+    body = request.get_json() or {}
+    if not isinstance(body, dict):
+        return jsonify({"error": "Неверный формат"}), 400
+    data = load_data()
+    keys = ["cities", "services", "coefficients", "date_coefficients",
+            "slot_statuses", "weekly_schedule", "city_schedule", "settings", "min_order"]
+    applied = []
+    for k in keys:
+        if k in body:
+            data[k] = body[k]
+            applied.append(k)
+    if not applied:
+        return jsonify({"error": "В файле нет настроек"}), 400
+    changed, data = migrate_data(data)
+    save_data(data)
+    return jsonify({"status": "ok", "applied": applied})
+
+
 HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="ru">
 <head>
@@ -834,13 +873,11 @@ function isCityScheduleBlocked(date, hour, clientCity) {
   const s = DATA.settings || {};
   if (!s.city_schedule_enabled) return false;
   const cs = DATA.city_schedule || {};
-  const d = dayOfWeek(date);
-  const anyActive = Object.keys(cs).some(c => (cs[c] || {})['d' + d] && (cs[c]['d' + d] || []).length);
-  if (!anyActive) return false;
-  for (const cityName in cs) {
-    const hours = (cs[cityName] || {})['d' + d] || [];
-    if (hours.includes(hour)) return false;
-  }
+  const key = 'd' + dayOfWeek(date);
+  const clientHours = (cs[clientCity] || {})[key] || [];
+  const anyMarked = Object.keys(cs).some(c => ((cs[c] || {})[key] || []).length > 0);
+  if (!anyMarked) return false;
+  if (clientHours.length > 0) return !clientHours.includes(hour);
   return true;
 }
 function getDaySlots(date, clientCity) {
@@ -1034,12 +1071,8 @@ function renderClient() {
     html += '<div class="info-box">Выбрано: <b>' + CLIENT.startHour + ':00 – ' + (CLIENT.startHour + neededHours) + ':00</b> (' + neededHours + ' ч.), затем 🚗 дорога ' + travelH + ' ч.</div>';
     const coef = coefficientFor(CLIENT.startHour, day);
     const dc = dateCoefficientFor(CLIENT.date);
-    if (coef) {
-      html += '<div class="info-box" style="background:var(--yellow);color:var(--yellow-text);border-color:var(--yellow);"><b>⚠ В выбранное время действует наценка: ' + escapeHtml(coef.name) + ' ×' + coef.multiplier + '</b></div>';
-    }
-    if (dc) {
-      html += '<div class="info-box" style="background:var(--yellow);color:var(--yellow-text);border-color:var(--yellow);"><b>⚠ На эту дату действует коэффициент: ' + escapeHtml(dc.name || 'сезонный') + ' ×' + dc.multiplier + '</b></div>';
-    }
+    if (coef) html += '<div class="info-box" style="background:var(--yellow);color:var(--yellow-text);border-color:var(--yellow);"><b>⚠ В выбранное время действует наценка: ' + escapeHtml(coef.name) + ' ×' + coef.multiplier + '</b></div>';
+    if (dc) html += '<div class="info-box" style="background:var(--yellow);color:var(--yellow-text);border-color:var(--yellow);"><b>⚠ На эту дату действует коэффициент: ' + escapeHtml(dc.name || 'сезонный') + ' ×' + dc.multiplier + '</b></div>';
   }
   html += '</div>';
   const calc = calcTotal();
@@ -1339,7 +1372,7 @@ function renderAdminOrders() {
 function renderAdminCitySchedule() {
   const cs = DATA.city_schedule || {};
   let html = '<div class="card"><h4>Расписание по сёлам</h4>';
-  html += '<div style="font-size:13px;color:var(--text-muted);margin-bottom:10px;">Укажите, в какие часы вы работаете в конкретном селе. Клиенты из <b>других сёл</b> смогут выбирать только эти часы (когда вы будете в этом селе). Для самого села ограничение не действует.</div>';
+  html += '<div style="font-size:13px;color:var(--text-muted);margin-bottom:10px;">Отметьте часы, когда вы работаете <b>в этом селе</b>. Клиенты этого села смогут выбрать только эти часы. Для клиентов других сёл эти часы будут закрыты. Если у села ничего не отмечено — при включённом ограничении все часы для него закрыты.</div>';
   html += '<label class="toggle-label"><input type="checkbox"' + ((DATA.settings || {}).city_schedule_enabled ? ' checked' : '') + ' onchange="DATA.settings.city_schedule_enabled=this.checked;saveData()"><span>Включить ограничение по сёлам</span></label>';
   html += '<div class="field"><label>Село</label><select onchange="ADMIN.citySchedCity=this.value;renderAdmin()">';
   DATA.cities.forEach(c => { html += '<option value="' + escapeHtml(c.name) + '"' + (c.name === ADMIN.citySchedCity ? ' selected' : '') + '>' + escapeHtml(c.name) + '</option>'; });
@@ -1503,6 +1536,12 @@ async function deleteVariant(si, vi) { if (DATA.services[si].variants.length <= 
 function renderAdminSettings() {
   const s = DATA.settings || {};
   let html = '';
+  html += '<div class="card"><h4>Резервная копия настроек</h4>';
+  html += '<div style="font-size:12px;color:var(--text-muted);margin-bottom:10px;">Выгрузите настройки (услуги, города, коэффициенты, статусы, график) в JSON — на случай сброса. Загрузить можно обратно тем же файлом.</div>';
+  html += '<div style="display:flex;gap:8px;flex-wrap:wrap;">';
+  html += '<button class="btn btn-sm" onclick="exportSettings()">⬇️ Выгрузить настройки</button>';
+  html += '<label class="btn btn-sm btn-outline" style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;margin:0;">⬆️ Загрузить настройки<input type="file" accept="application/json" style="display:none;" onchange="importSettings(this.files[0]); this.value=\'\';"></label>';
+  html += '</div></div>';
   html += '<div class="card"><h4>Минимальная сумма</h4><div class="field"><input type="number" value="' + DATA.min_order + '" onchange="DATA.min_order=parseFloat(this.value)||0;saveData()"></div></div>';
   html += '<div class="card"><h4>Города, выезд и часы дороги</h4>';
   html += '<div class="row" style="margin-bottom:10px;"><input type="text" id="newCityName" placeholder="Название"><input type="number" id="newCityFee" placeholder="Выезд ₽" value="0" style="max-width:100px;flex:0 0 100px;"><button class="btn" onclick="addCity()">+</button></div>';
@@ -1619,6 +1658,42 @@ async function loadSupportMsgs() {
 }
 async function sendSupportMsg() { const inp = document.getElementById('supportInput'); if (!inp) return; const text = inp.value.trim(); if (!text) return; inp.value = ''; await fetch('/api/support/send', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({client_id: CLIENT_ID, text: text, sender: 'client', name: CLIENT.name || '', phone: CLIENT.phone || ''}) }); await loadSupportMsgs(); }
 function startSupportPoll() { if (SUPPORT_POLL) clearInterval(SUPPORT_POLL); SUPPORT_POLL = setInterval(() => { if (!IS_ADMIN && document.getElementById('supportChatMsgs')) loadSupportMsgs(); }, 5000); }
+
+async function exportSettings() {
+  try {
+    const res = await fetch('/api/settings/export', { headers: {'X-Admin-Token': ADMIN_TOKEN} });
+    if (!res.ok) { alert('Ошибка выгрузки: ' + res.status); return; }
+    const data = await res.json();
+    const blob = new Blob([JSON.stringify(data, null, 2)], {type: 'application/json'});
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const d = new Date();
+    const name = 'settings_' + d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0') + '-' + String(d.getDate()).padStart(2,'0') + '.json';
+    a.href = url; a.download = name;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+    showBanner('✅ Настройки выгружены', '#10B981');
+  } catch (e) { alert('Ошибка: ' + e.message); }
+}
+
+async function importSettings(file) {
+  if (!file) return;
+  if (!confirm('Заменить текущие настройки данными из файла? Заявки и отзывы не затрагиваются.')) return;
+  try {
+    const text = await file.text();
+    const data = JSON.parse(text);
+    const res = await fetch('/api/settings/import', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', 'X-Admin-Token': ADMIN_TOKEN},
+      body: JSON.stringify(data)
+    });
+    const j = await res.json();
+    if (j.error) { alert('Ошибка: ' + j.error); return; }
+    await loadData();
+    renderAdmin();
+    showBanner('✅ Настройки загружены', '#10B981');
+  } catch (e) { alert('Ошибка чтения файла: ' + e.message); }
+}
 
 async function init() {
   askNotifyPermission();
