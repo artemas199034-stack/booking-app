@@ -237,6 +237,8 @@ def check_order_conflicts(data, date, start_hour, end_hour, exclude_id=None):
         for h in range(start_hour, end_hour):
             if sc.get(h) == 'closed' or (isinstance(sc.get(h), dict) and sc.get(h).get('statusId')):
                 return f"Час {h}:00 закрыт в расписании"
+    if date in (data.get("city_schedule") or {}):
+        pass
     for o in data.get("orders", []):
         if exclude_id is not None and o.get("id") == exclude_id: continue
         if o.get("date") != date or not o.get("active", True): continue
@@ -564,31 +566,21 @@ def api_stats():
     data = load_data()
     orders = data.get("orders", [])
     reviews = data.get("reviews", [])
-    by_city = {}
-    by_hour = {}
-    by_month = {}
-    total_orders = 0
-    total_sum = 0
+    by_city = {}; by_hour = {}; by_month = {}
+    total_orders = 0; total_sum = 0
     for o in orders:
         if o.get("status") == "rejected": continue
         total_orders += 1
         total_sum += float(o.get("total") or 0)
-        c = o.get("city", "")
-        by_city[c] = by_city.get(c, 0) + 1
-        h = o.get("start_hour", 0)
-        by_hour[h] = by_hour.get(h, 0) + 1
+        c = o.get("city", ""); by_city[c] = by_city.get(c, 0) + 1
+        h = o.get("start_hour", 0); by_hour[h] = by_hour.get(h, 0) + 1
         created = o.get("created", "")[:7]
-        if created:
-            by_month[created] = by_month.get(created, 0) + float(o.get("total") or 0)
+        if created: by_month[created] = by_month.get(created, 0) + float(o.get("total") or 0)
     avg_rating = round(sum(r.get("rating", 0) for r in reviews) / len(reviews), 2) if reviews else 0
     return jsonify({
-        "total_orders": total_orders,
-        "total_sum": round(total_sum),
-        "by_city": by_city,
-        "by_hour": by_hour,
-        "by_month": by_month,
-        "reviews_count": len(reviews),
-        "avg_rating": avg_rating
+        "total_orders": total_orders, "total_sum": round(total_sum),
+        "by_city": by_city, "by_hour": by_hour, "by_month": by_month,
+        "reviews_count": len(reviews), "avg_rating": avg_rating
     })
 
 
@@ -766,7 +758,7 @@ let CLIENT = {
 };
 let SUCCESS_ORDER = null;
 let EDITING_ORDER = null;
-let ADMIN = { tab: 'orders', scheduleDate: '', weeklyDay: 0, copyBuffer: null, pollTimer: null, search: '', filterStatus: 'all', citySchedCity: '', citySchedDay: 1 };
+let ADMIN = { tab: 'orders', scheduleDate: '', weeklyDay: 1, copyBuffer: null, pollTimer: null, search: '', filterStatus: 'all', citySchedCity: '', citySchedDay: 1 };
 let MOVE_ORDER = null;
 let CLIENT_POLL = null;
 let SUPPORT_POLL = null;
@@ -860,13 +852,7 @@ function getDaySlots(date, clientCity) {
     const sc = DATA.schedule[date];
     for (let h = 5; h <= 23; h++) { if (sc[h] === 'closed') result[h] = {type: 'closed', statusId: sc[h + '_status'] || null}; else if (sc[h] && sc[h].statusId) result[h] = {type: 'closed', statusId: sc[h].statusId}; }
   }
-  if (clientCity) {
-    for (let h = 5; h <= 23; h++) {
-      if (result[h].type === 'free' && isCityScheduleBlocked(date, h, clientCity)) {
-        result[h] = {type: 'closed', statusId: null};
-      }
-    }
-  }
+  if (clientCity) { for (let h = 5; h <= 23; h++) { if (result[h].type === 'free' && isCityScheduleBlocked(date, h, clientCity)) result[h] = {type: 'closed', statusId: null}; } }
   DATA.orders.forEach(o => {
     if (o.date === date && o.id !== (EDITING_ORDER ? EDITING_ORDER.id : -1)) {
       for (let h = o.start_hour; h < o.end_hour; h++) result[h] = {type: 'busy', order: o};
@@ -977,9 +963,11 @@ function renderTaskCard(t, idx, avail, travelH) {
         html += '<div class="field"><label>Площадь (м²)</label><input type="number" value="' + t.area + '" onchange="handleTaskArea(' + idx + ', this.value)"></div>';
         html += '<div class="info-box">Время: <b>' + calcTaskHours(t) + ' ч.</b></div>';
       }
+      html += '<div class="info-box" style="background:var(--yellow);color:var(--yellow-text);border-color:var(--yellow);font-size:13px;">⚠ Объём будет перепроверен исполнителем. Если замеры клиента не совпадут с фактическими, итоговая сумма может измениться.</div>';
     } else if (isVolUnit && t.unknownVolume) {
       html += '<div class="field"><label>Время работы</label><div class="counter">';
       html += '<button onclick="handleTaskManualHours(' + idx + ', -1)"' + (t.manualHours <= 1 ? ' disabled' : '') + '>−</button><div class="val">' + t.manualHours + ' ч.</div><button onclick="handleTaskManualHours(' + idx + ', 1)"' + (t.manualHours >= 5 ? ' disabled' : '') + '>+</button></div></div>';
+      html += '<div class="info-box" style="background:var(--yellow);color:var(--yellow-text);border-color:var(--yellow);font-size:13px;">⚠ Объём будет определён на месте исполнителем. Итоговая сумма может измениться.</div>';
     } else if (isManualTaskMode(t)) {
       if (v.unit === 'h') {
         html += '<div class="field"><label>Опишите задачу</label><textarea onchange="handleTaskTaskDesc(' + idx + ', this.value)">' + escapeHtml(t.taskDesc) + '</textarea></div>';
@@ -1042,28 +1030,36 @@ function renderClient() {
   html += '<div class="slots-grid">';
   for (let hh = 5; hh <= 23; hh++) html += renderSlotHtml(hh, slots, CLIENT.selectedHours, day, {mode: 'client'});
   html += '</div>';
-  if (CLIENT.startHour !== null) html += '<div class="info-box">Выбрано: <b>' + CLIENT.startHour + ':00 – ' + (CLIENT.startHour + neededHours) + ':00</b> (' + neededHours + ' ч.), затем 🚗 дорога ' + travelH + ' ч.</div>';
+  if (CLIENT.startHour !== null) {
+    html += '<div class="info-box">Выбрано: <b>' + CLIENT.startHour + ':00 – ' + (CLIENT.startHour + neededHours) + ':00</b> (' + neededHours + ' ч.), затем 🚗 дорога ' + travelH + ' ч.</div>';
+    const coef = coefficientFor(CLIENT.startHour, day);
+    const dc = dateCoefficientFor(CLIENT.date);
+    if (coef) {
+      html += '<div class="info-box" style="background:var(--yellow);color:var(--yellow-text);border-color:var(--yellow);"><b>⚠ В выбранное время действует наценка: ' + escapeHtml(coef.name) + ' ×' + coef.multiplier + '</b></div>';
+    }
+    if (dc) {
+      html += '<div class="info-box" style="background:var(--yellow);color:var(--yellow-text);border-color:var(--yellow);"><b>⚠ На эту дату действует коэффициент: ' + escapeHtml(dc.name || 'сезонный') + ' ×' + dc.multiplier + '</b></div>';
+    }
+  }
   html += '</div>';
   const calc = calcTotal();
   html += '<div class="card"><h3><span class="step-num">4</span>Контакты</h3>';
   html += '<div class="field"><label>Имя *</label><input type="text" value="' + escapeHtml(CLIENT.name) + '" onchange="handleNameChange(this.value)"></div>';
   html += '<div class="field"><label>Телефон *</label><input type="tel" value="' + escapeHtml(CLIENT.phone) + '" oninput="onPhoneInput(this)" placeholder="+7 (999) 000-00-00"></div>';
   html += '<div class="field"><label>Адрес *</label><input type="text" value="' + escapeHtml(CLIENT.address) + '" onchange="handleAddressChange(this.value)"></div>';
-  if (s.show_address_comment) {
-    html += '<div class="field"><label>Комментарий к адресу</label><input type="text" value="' + escapeHtml(CLIENT.addressComment) + '" onchange="handleAddressComment(this.value)" placeholder="Код на калитке, как найти дом..."></div>';
-  }
+  if (s.show_address_comment) html += '<div class="field"><label>Комментарий к адресу</label><input type="text" value="' + escapeHtml(CLIENT.addressComment) + '" onchange="handleAddressComment(this.value)" placeholder="Код на калитке, как найти дом..."></div>';
   if (s.show_payment) {
     const opts = (s.payment_options || 'Наличные, Перевод').split(',').map(x => x.trim()).filter(Boolean);
     html += '<div class="field"><label>Способ оплаты</label><select onchange="handlePayment(this.value)"><option value="">— выберите —</option>';
     opts.forEach(o => { html += '<option value="' + escapeHtml(o) + '"' + (CLIENT.payment === o ? ' selected' : '') + '>' + escapeHtml(o) + '</option>'; });
     html += '</select></div>';
   }
-  if (s.show_call_button && s.phone_for_call) {
-    html += '<div class="field"><a class="btn btn-outline" style="display:block;text-align:center;text-decoration:none;" href="tel:' + escapeHtml(s.phone_for_call) + '">📞 Позвонить</a></div>';
-  }
+  if (s.show_call_button && s.phone_for_call) html += '<div class="field"><a class="btn btn-outline" style="display:block;text-align:center;text-decoration:none;" href="tel:' + escapeHtml(s.phone_for_call) + '">📞 Позвонить</a></div>';
   html += '<div class="info-box">';
   CLIENT.tasks.forEach((t, idx) => { if (!t.serviceId) return; const v = getVariant(t.serviceId, t.variantId); const sv = getService(t.serviceId); html += '<div class="info-row"><span>Задача ' + (idx + 1) + '</span><span>' + (sv ? escapeHtml(sv.name) : '') + ' / ' + (v ? escapeHtml(v.name) : '') + '</span></div>'; });
   html += '<div class="info-row"><span>Время работы</span><span>' + calc.hours + ' ч. + ' + travelH + ' ч. дорога</span></div>';
+  html += '<div class="info-row"><span>Базовая стоимость</span><span>' + Math.round(calc.base) + ' ₽</span></div>';
+  if (calc.coef > 0) html += '<div class="info-row"><span>Наценка (' + (calc.coefInfo || 'коэффициент') + ')</span><span>+' + Math.round(calc.coef) + ' ₽</span></div>';
   if (calc.minApplied) html += '<div class="info-row"><span>Применена минимальная сумма: ' + DATA.min_order + ' ₽</span><span></span></div>';
   if (calc.fee > 0) html += '<div class="info-row"><span>Выезд в ' + escapeHtml(CLIENT.city) + '</span><span>+' + calc.fee + ' ₽</span></div>';
   html += '<div class="info-row total"><span>Итого</span><span>' + calc.total + ' ₽</span></div></div>';
@@ -1100,13 +1096,10 @@ function renderSuccessScreen() {
   html += '</div>';
   if (o.status === 'done' || o.status === 'rejected') {
     html += '<button class="btn btn-outline" style="width:100%;margin-top:12px;" onclick="newOrder()">Оформить ещё один заказ</button>';
-    html += '<button class="btn btn-green" style="width:100%;margin-top:8px;" onclick="repeatOrder()">🔁 Повторить прошлую заявку</button>';
   } else {
     html += '<div style="text-align:center;color:var(--text-muted);font-size:13px;margin-top:12px;">Заявка активна. Дождитесь выполнения или отмены администратором.</div>';
   }
-  if (s.show_call_button && s.phone_for_call) {
-    html += '<div class="field" style="margin-top:12px;"><a class="btn btn-outline" style="display:block;text-align:center;text-decoration:none;" href="tel:' + escapeHtml(s.phone_for_call) + '">📞 Позвонить</a></div>';
-  }
+  if (s.show_call_button && s.phone_for_call) html += '<div class="field" style="margin-top:12px;"><a class="btn btn-outline" style="display:block;text-align:center;text-decoration:none;" href="tel:' + escapeHtml(s.phone_for_call) + '">📞 Позвонить</a></div>';
   if (o.status === 'done') {
     const already = (DATA.reviews || []).some(r => r.order_id === o.id);
     if (!already) {
@@ -1176,7 +1169,6 @@ async function refreshClientStatus(silent) {
 }
 function startClientPoll() { if (CLIENT_POLL) clearInterval(CLIENT_POLL); CLIENT_POLL = setInterval(() => { if (SUCCESS_ORDER && !IS_ADMIN) refreshClientStatus(false); }, 15000); }
 function newOrder() { SUCCESS_ORDER = null; EDITING_ORDER = null; CLIENT.startHour = null; CLIENT.selectedHours = []; CLIENT.tasks = [{ serviceId: '', variantId: '', area: 0, thickness: 0, qty: 1, unknownVolume: false, manualHours: 1, taskDesc: '', photos: [] }]; if (CLIENT_POLL) { clearInterval(CLIENT_POLL); CLIENT_POLL = null; } renderClient(); }
-function repeatOrder() { if (!SUCCESS_ORDER) return; const o = SUCCESS_ORDER; CLIENT.city = o.city; CLIENT.date = tomorrowStr(); CLIENT.startHour = null; CLIENT.selectedHours = []; CLIENT.name = o.name; CLIENT.phone = o.phone; CLIENT.address = o.address; CLIENT.tasks = (o.tasks || []).map(t => ({ serviceId: t.service_id, variantId: t.variant_id, area: t.params?.area || 0, thickness: t.params?.thickness || 0, qty: t.params?.qty || 1, unknownVolume: t.unknown_volume || false, manualHours: t.hours || 1, taskDesc: t.task_desc || '', photos: [] })); if (!CLIENT.tasks.length) CLIENT.tasks = [{ serviceId: '', variantId: '', area: 0, thickness: 0, qty: 1, unknownVolume: false, manualHours: 1, taskDesc: '', photos: [] }]; SUCCESS_ORDER = null; renderClient(); }
 async function submitOrder() {
   if (!CLIENT.name || CLIENT.name.trim().length < 2) { alert('Введите имя'); return; }
   if (phoneDigits(CLIENT.phone).length < 11) { alert('Введите полный телефон'); return; }
@@ -1300,6 +1292,7 @@ function renderAdminOrders() {
   const monthOrders = (DATA.orders || []).filter(o => { if (!o.created) return false; const d = new Date(o.created); return d.getMonth() === now.getMonth() && d.getFullYear() === now.getFullYear(); });
   const monthSum = monthOrders.reduce((s, o) => s + (parseFloat(o.total) || 0), 0);
   html += '<div class="stat-grid"><div class="stat-box"><div class="num">' + monthOrders.length + '</div><div class="lbl">Заявок за месяц</div></div><div class="stat-box"><div class="num">' + Math.round(monthSum) + ' ₽</div><div class="lbl">Сумма за месяц</div></div></div>';
+  html += '<div class="card"><h4>Калькулятор</h4><div class="field"><label>Сумма (₽)</label><input type="number" id="calcAmount" value="0" oninput="document.getElementById(\'calcTotal\').textContent=(parseFloat(this.value)||0).toFixed(0)+\' ₽\'"></div><div class="info-row total"><span>Итого</span><span id="calcTotal">0 ₽</span></div></div>';
   html += '<div class="search-bar"><input type="text" placeholder="🔍 Поиск: имя, телефон, село, номер..." value="' + escapeHtml(ADMIN.search) + '" oninput="ADMIN.search=this.value;renderAdmin()"></div>';
   html += '<div class="filter-row">';
   [['all', 'Все'], ['confirmed', 'Подтверждённые'], ['pending', 'На проверке'], ['done', 'Выполненные'], ['rejected', 'Отменённые']].forEach(([val, lbl]) => {
@@ -1536,6 +1529,34 @@ function renderAdminSettings() {
   html += '<div class="field"><label>Телефон для звонка</label><input type="text" value="' + escapeHtml(s.phone_for_call || '') + '" onchange="DATA.settings.phone_for_call=this.value;saveData()"></div>';
   html += '<div class="field"><label>Способы оплаты (через запятую)</label><input type="text" value="' + escapeHtml(s.payment_options || '') + '" onchange="DATA.settings.payment_options=this.value;saveData()"></div>';
   html += '</div>';
+  html += '<div class="card"><h4>Статусы слотов (подписи для клиента)</h4>';
+  (DATA.slot_statuses || []).forEach((st, si) => {
+    html += '<div class="city-chip"><input type="text" value="' + escapeHtml(st.label) + '" onchange="DATA.slot_statuses[' + si + '].label=this.value;saveData();renderAdmin()" style="flex:1;">';
+    html += '<select onchange="DATA.slot_statuses[' + si + '].color=this.value;saveData();renderAdmin()">';
+    ['red','gray','blue','orange'].forEach(col => { html += '<option value="' + col + '"' + (st.color === col ? ' selected' : '') + '>' + col + '</option>'; });
+    html += '</select>';
+    html += '<button onclick="DATA.slot_statuses.splice(' + si + ',1);saveData();renderAdmin()">×</button></div>';
+  });
+  html += '<button class="btn btn-sm" onclick="addStatus()">+ Добавить статус</button>';
+  html += '</div>';
+  html += '<div class="card"><h4>Постоянный график (по дням недели)</h4>';
+  html += '<div class="day-picker">';
+  const dayNames = ['Пн','Вт','Ср','Чт','Пт','Сб','Вс'];
+  const dayOrder = [1,2,3,4,5,6,0];
+  dayOrder.forEach((dn, idx) => {
+    html += '<button class="' + (ADMIN.weeklyDay === dn ? 'active' : '') + '" onclick="ADMIN.weeklyDay=' + dn + ';renderAdmin()">' + dayNames[idx] + '</button>';
+  });
+  html += '</div><div class="slots-grid">';
+  const wkKey = 'd' + ADMIN.weeklyDay;
+  const wk = DATA.weekly_schedule[wkKey] || {};
+  for (let h = 5; h <= 23; h++) {
+    const cur = wk[h];
+    const st = cur ? (DATA.slot_statuses || []).find(x => x.id === cur) : null;
+    let cls = 'slot';
+    if (cur) { cls += ' closed'; if (st) cls += ' slot-closed-' + (st.color || 'red'); }
+    html += '<div class="' + cls + '" onclick="toggleWeeklyHour(' + h + ')">' + h + ':00' + (st ? '<div class="sub">' + escapeHtml(st.label) + '</div>' : '') + '</div>';
+  }
+  html += '</div><button class="btn btn-sm" style="margin-top:8px;" onclick="clearWeeklyDay()">Очистить день</button></div>';
   html += '<div class="card"><h4>Дата-коэффициенты (сезонные)</h4>';
   (DATA.date_coefficients || []).forEach((c, ci) => {
     html += '<div class="city-chip"><span class="city-name">' + escapeHtml(c.name || '') + '</span>';
@@ -1547,6 +1568,22 @@ function renderAdminSettings() {
   html += '<button class="btn btn-sm" onclick="addDateCoef()">+ Добавить</button>';
   html += '</div>';
   return html;
+}
+async function addStatus() { if (!DATA.slot_statuses) DATA.slot_statuses = []; DATA.slot_statuses.push({id: 'st_' + Date.now(), label: 'Новый статус', color: 'red'}); await saveData(); renderAdmin(); }
+async function toggleWeeklyHour(h) {
+  const wkKey = 'd' + ADMIN.weeklyDay;
+  if (!DATA.weekly_schedule) DATA.weekly_schedule = {};
+  if (!DATA.weekly_schedule[wkKey]) DATA.weekly_schedule[wkKey] = {};
+  const cur = DATA.weekly_schedule[wkKey][h];
+  if (cur) delete DATA.weekly_schedule[wkKey][h];
+  else { const def = (DATA.slot_statuses || [])[0]; DATA.weekly_schedule[wkKey][h] = def ? def.id : 'closed'; }
+  await saveData(); renderAdmin();
+}
+async function clearWeeklyDay() {
+  const wkKey = 'd' + ADMIN.weeklyDay;
+  if (!DATA.weekly_schedule) DATA.weekly_schedule = {};
+  DATA.weekly_schedule[wkKey] = {};
+  await saveData(); renderAdmin();
 }
 function addDateCoef() { if (!DATA.date_coefficients) DATA.date_coefficients = []; DATA.date_coefficients.push({id: 'dc' + Date.now(), name: 'Праздники', from: todayStr(), to: todayStr(), multiplier: 1.3}); saveData(); renderAdmin(); }
 function openCityServicesModal(ci) {
