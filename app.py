@@ -5,9 +5,12 @@
 #        старт 5:00 разрешён (дорога до может быть < 5:00); end + T <= 23;
 #        дорога — резерв (не оплачивается); в смете про дорогу не пишем;
 #        выезд (city.fee) — оплачивается отдельно.
+# ПРИГЛАШЕНИЯ: одноразовые /?invite=ТОКЕН; вкладка «Приглашения» в админке.
+# БЛОКИРОВКА: по телефону (blocked). Заблокированный не может: создать
+#        заявку, изменить её, оставить отзыв, писать в чат.
 # ============================================================================
 
-import os, json, io, time, secrets, threading, datetime
+import os, json, io, time, secrets, threading, datetime, re
 from functools import wraps
 from flask import Flask, request, jsonify, redirect, make_response
 
@@ -39,6 +42,10 @@ _DATA_LOCK = threading.RLock()
 _ICON_CACHE = {}
 SESSION_COOKIE = "admin_session"
 SESSION_TTL = 30 * 24 * 3600
+
+
+def _digits(s):
+    return "".join(ch for ch in (s or "") if ch.isdigit())
 
 
 def get_default_data():
@@ -86,6 +93,8 @@ def get_default_data():
         "reviews": [],
         "audit": [],
         "admin_sessions": [],
+        "invites": [],
+        "blocked": [],
         "settings": {
             "show_reviews": True,
             "show_address_comment": True,
@@ -122,6 +131,8 @@ def migrate_data(data):
     if "reviews" not in data: data["reviews"] = []; changed = True
     if "audit" not in data: data["audit"] = []; changed = True
     if "admin_sessions" not in data: data["admin_sessions"] = []; changed = True
+    if "invites" not in data: data["invites"] = []; changed = True
+    if "blocked" not in data: data["blocked"] = []; changed = True
     if "settings" not in data: data["settings"] = get_default_data()["settings"]; changed = True
     else:
         default_s = get_default_data()["settings"]
@@ -267,6 +278,41 @@ def audit_log(data, action, order_id=None, extra=""):
         pass
 
 
+# ---------------------------------------------------------------------------
+# Блокировки (по телефону)
+# ---------------------------------------------------------------------------
+
+def _is_blocked(data, phone):
+    d = _digits(phone)
+    if not d: return None
+    for b in data.get("blocked", []) or []:
+        if _digits(b.get("phone")) == d:
+            return b
+    return None
+
+
+def _block_phone(data, phone, name="", reason=""):
+    d = _digits(phone)
+    if not d: return None
+    existing = _is_blocked(data, phone)
+    if existing: return existing
+    b = {"id": (max([x.get("id", 0) for x in data.get("blocked", [])] or [0]) + 1),
+         "phone": phone, "name": name, "reason": reason, "created": now_iso()}
+    data.setdefault("blocked", []).append(b)
+    return b
+
+
+def _unblock_phone(data, phone):
+    d = _digits(phone)
+    before = len(data.get("blocked", []))
+    data["blocked"] = [b for b in data.get("blocked", []) if _digits(b.get("phone")) != d]
+    return len(data["blocked"]) != before
+
+
+# ---------------------------------------------------------------------------
+# Сессии админа
+# ---------------------------------------------------------------------------
+
 def _cleanup_sessions(data):
     now = time.time()
     sessions = data.get("admin_sessions") or []
@@ -306,6 +352,10 @@ def admin_required(fn):
         return fn(*args, **kwargs)
     return wrapper
 
+
+# ---------------------------------------------------------------------------
+# PWA: манифесты, SW, иконки
+# ---------------------------------------------------------------------------
 
 def _make_png_icon(size, bg, emoji_text):
     key = (size, bg, emoji_text)
@@ -357,7 +407,7 @@ def manifest_admin():
 @app.route('/sw.js')
 def sw():
     js = (
-        "const CACHE = 'app-v3';\n"
+        "const CACHE = 'app-v4';\n"
         "self.addEventListener('install', e => {\n"
         "  e.waitUntil(caches.open(CACHE).then(c => c.addAll(['/', '/manifest.json', '/icon-client.svg']).catch(()=>{})));\n"
         "  self.skipWaiting();\n"
@@ -467,7 +517,7 @@ def api_admin_logout():
 def api_get_data():
     data = load_data()
     if not is_admin_request():
-        safe = {k: v for k, v in data.items() if k not in ("orders", "chats", "admin_sessions", "audit")}
+        safe = {k: v for k, v in data.items() if k not in ("orders", "chats", "admin_sessions", "audit", "invites", "blocked")}
         safe_orders = []
         for o in data.get("orders", []):
             if not o.get("active", True): continue
@@ -493,6 +543,16 @@ def api_post_data():
     return jsonify({"status": "ok"})
 
 
+@app.route('/api/check-blocked', methods=['GET'])
+def api_check_blocked():
+    phone = request.args.get("phone", "")
+    data = load_data()
+    b = _is_blocked(data, phone)
+    if b:
+        return jsonify({"blocked": True, "reason": b.get("reason", "")})
+    return jsonify({"blocked": False})
+
+
 @app.route('/api/my-orders', methods=['GET'])
 def api_my_orders():
     cid = (request.args.get("client_id") or "").strip()
@@ -500,10 +560,10 @@ def api_my_orders():
     if not cid and not phone: return jsonify({"orders": []})
     data = load_data()
     res = []
-    digits = "".join(ch for ch in phone if ch.isdigit())
+    digits = _digits(phone)
     for o in data.get("orders", []):
         match = (cid and o.get("client_id") == cid) or \
-                (digits and "".join(ch for ch in (o.get("phone") or "") if ch.isdigit()) == digits)
+                (digits and _digits(o.get("phone")) == digits)
         if not match: continue
         res.append({
             "id": o.get("id"), "number": o.get("number"), "date": o.get("date"),
@@ -519,6 +579,111 @@ def api_my_orders():
     return jsonify({"orders": res})
 
 
+# ---------------------------------------------------------------------------
+# Приглашения (одноразовые)
+# ---------------------------------------------------------------------------
+
+@app.route('/api/invites', methods=['GET'])
+@admin_required
+def api_invites_list():
+    data = load_data()
+    return jsonify({"invites": data.get("invites", [])})
+
+
+@app.route('/api/invites', methods=['POST'])
+@admin_required
+def api_invites_create():
+    body = request.get_json(silent=True) or {}
+    note = (body.get("note") or "").strip()[:100]
+    data = load_data()
+    inv = {"token": secrets.token_urlsafe(12), "note": note, "used": False,
+           "used_client_id": "", "created": now_iso(), "used_at": ""}
+    data.setdefault("invites", []).append(inv)
+    save_data(data)
+    return jsonify({"status": "ok", "invite": inv})
+
+
+@app.route('/api/invites/<token>/revoke', methods=['POST'])
+@admin_required
+def api_invites_revoke(token):
+    data = load_data()
+    invites = data.get("invites", [])
+    found = False
+    for inv in invites:
+        if inv.get("token") == token:
+            inv["used"] = True
+            inv["used_at"] = now_iso()
+            inv["used_client_id"] = inv.get("used_client_id") or "revoked"
+            found = True
+            break
+    if not found: return jsonify({"error": "Не найдено"}), 404
+    data["invites"] = invites
+    save_data(data)
+    return jsonify({"status": "ok"})
+
+
+@app.route('/api/invite/activate', methods=['POST'])
+def api_invite_activate():
+    body = request.get_json(silent=True) or {}
+    token = (body.get("token") or "").strip()
+    client_id = (body.get("client_id") or "").strip()
+    if not token or not client_id: return jsonify({"error": "Нет данных"}), 400
+    data = load_data()
+    invites = data.get("invites", [])
+    inv = next((x for x in invites if x.get("token") == token), None)
+    if not inv: return jsonify({"error": "Приглашение не найдено"}), 404
+    if inv.get("used"): return jsonify({"error": "Приглашение уже использовано"}), 409
+    inv["used"] = True
+    inv["used_client_id"] = client_id
+    inv["used_at"] = now_iso()
+    data["invites"] = invites
+    save_data(data)
+    return jsonify({"status": "ok"})
+
+
+# ---------------------------------------------------------------------------
+# Блокировки: API админки
+# ---------------------------------------------------------------------------
+
+@app.route('/api/blocked', methods=['GET'])
+@admin_required
+def api_blocked_list():
+    data = load_data()
+    return jsonify({"blocked": data.get("blocked", [])})
+
+
+@app.route('/api/blocked', methods=['POST'])
+@admin_required
+def api_blocked_add():
+    body = request.get_json(silent=True) or {}
+    phone = (body.get("phone") or "").strip()
+    name = (body.get("name") or "").strip()
+    reason = (body.get("reason") or "").strip()[:200]
+    if len(_digits(phone)) < 5:
+        return jsonify({"error": "Некорректный телефон"}), 400
+    data = load_data()
+    b = _block_phone(data, phone, name, reason)
+    audit_log(data, "block_phone", None, _digits(phone))
+    save_data(data)
+    return jsonify({"status": "ok", "blocked": b})
+
+
+@app.route('/api/blocked/remove', methods=['POST'])
+@admin_required
+def api_blocked_remove():
+    body = request.get_json(silent=True) or {}
+    phone = (body.get("phone") or "").strip()
+    data = load_data()
+    ok = _unblock_phone(data, phone)
+    audit_log(data, "unblock_phone", None, _digits(phone))
+    save_data(data)
+    return jsonify({"status": "ok" if ok else "not_found"})
+
+
+# ---------------------------------------------------------------------------
+# Валидация (A4 + шаг 0.5 + границы)
+# ---------------------------------------------------------------------------
+
 def _is_half_step(x):
     try: v = float(x)
     except Exception: return False
@@ -527,8 +692,11 @@ def _is_half_step(x):
 
 def _validate_order_payload(data, city, order):
     phone = (order.get("phone") or "").strip()
-    digits = "".join(ch for ch in phone if ch.isdigit())
+    digits = _digits(phone)
     if len(digits) < 11: return "Введите полный телефон"
+    b = _is_blocked(data, phone)
+    if b:
+        return "Вы заблокированы. Причина: " + (b.get("reason") or "нарушение правил")
     name = (order.get("name") or "").strip()
     if len(name) < 2: return "Введите имя"
     address = (order.get("address") or "").strip()
@@ -601,6 +769,19 @@ def api_create_order():
     if not city: return jsonify({"error": "Неизвестное село"}), 400
     order = body.get("order") or {}
     order.setdefault("travel_hours", city.get("travel_hours", 0.5))
+    # блокировка по телефону
+    b = _is_blocked(data, order.get("phone"))
+    if b:
+        return jsonify({"error": "Вы заблокированы. Причина: " + (b.get("reason") or "нарушение правил")}), 403
+    # приглашение (одноразовое): если передан токен — проверяем
+    invite_token = (body.get("invite_token") or "").strip()
+    if invite_token:
+        inv = next((x for x in data.get("invites", []) if x.get("token") == invite_token), None)
+        if not inv:
+            return jsonify({"error": "Приглашение не найдено"}), 400
+        cid = (body.get("client_id") or "").strip()
+        if inv.get("used") and inv.get("used_client_id") and inv.get("used_client_id") != cid:
+            return jsonify({"error": "Приглашение уже использовано другим устройством"}), 409
     err = _validate_order_payload(data, city, order)
     if err: return jsonify({"error": err}), 400
     date = order.get("date")
@@ -631,6 +812,9 @@ def api_update_order(order_id):
     o = next((x for x in data.get("orders", []) if x.get("id") == order_id), None)
     if not o: return jsonify({"error": "Заявка не найдена"}), 404
     if not o.get("active", True): return jsonify({"error": "Заявка уже закрыта"}), 400
+    b = _is_blocked(data, body.get("phone") or o.get("phone"))
+    if b:
+        return jsonify({"error": "Вы заблокированы. Причина: " + (b.get("reason") or "нарушение правил")}), 403
     new_date = body.get("date"); new_start = body.get("start_hour"); new_end = body.get("end_hour")
     if new_date is None or new_start is None or new_end is None:
         return jsonify({"error": "Не указаны дата/время"}), 400
@@ -720,7 +904,12 @@ def api_support_send():
     name = (body.get("name") or "").strip(); phone = (body.get("phone") or "").strip()
     if not client_id or not text: return jsonify({"error": "Нет данных"}), 400
     if sender == "admin" and not is_admin_request(): return jsonify({"error": "Unauthorized"}), 401
-    data = load_data(); chats = data.get("chats", {})
+    data = load_data()
+    if sender == "client":
+        b = _is_blocked(data, phone)
+        if b:
+            return jsonify({"error": "Вы заблокированы. Причина: " + (b.get("reason") or "нарушение правил")}), 403
+    chats = data.get("chats", {})
     if client_id not in chats:
         chats[client_id] = {"client_id": client_id, "name": name, "phone": phone, "messages": [], "read_by_admin": True}
     c = chats[client_id]
@@ -781,6 +970,9 @@ def api_review_add():
     data = load_data()
     o = next((x for x in data.get("orders", []) if x.get("id") == order_id), None)
     if not o: return jsonify({"error": "Заявка не найдена"}), 404
+    b = _is_blocked(data, o.get("phone"))
+    if b:
+        return jsonify({"error": "Вы заблокированы. Причина: " + (b.get("reason") or "нарушение правил")}), 403
     if o.get("status") != "done": return jsonify({"error": "Отзыв только после выполнения"}), 400
     if any(r.get("order_id") == order_id for r in data.get("reviews", [])):
         return jsonify({"error": "Отзыв уже оставлен"}), 400
@@ -788,6 +980,7 @@ def api_review_add():
            "order_id": order_id, "order_number": o.get("number"),
            "rating": rating, "text": text, "photos": photos,
            "name": o.get("name", ""), "city": o.get("city", ""),
+           "phone": o.get("phone", ""),
            "service": o.get("service_name", ""), "created": now_iso()}
     data.setdefault("reviews", []).append(rev); save_data(data)
     return jsonify({"status": "ok", "id": rev["id"]})
@@ -1163,6 +1356,9 @@ let SUPPORT_POLL = null;
 let REVIEW_STAR = 0;
 let REVIEW_PHOTOS = [];
 let DEFERRED_INSTALL_PROMPT = null;
+let INVITE_TOKEN = '';
+let ADMIN_INVITES = null;
+let ADMIN_BLOCKED = null;
 const INSTALL_DISMISS_KEY = 'installBannerDismissed';
 
 function getClientId() { let cid = localStorage.getItem('clientId'); if (!cid) { cid = 'c_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8); localStorage.setItem('clientId', cid); } return cid; }
@@ -1189,6 +1385,27 @@ function beep() { try { const ctx = new (window.AudioContext || window.webkitAud
 function showBanner(text, color) { const b = document.createElement('div'); b.className = 'notify-banner'; b.style.background = color || '#10B981'; b.textContent = text; document.body.appendChild(b); setTimeout(() => b.remove(), 6000); }
 function askNotifyPermission() { if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission().catch(() => {}); }
 function sysNotify(title, body) { if ('Notification' in window && Notification.permission === 'granted') { try { new Notification(title, {body: body}); } catch (e) {} } }
+
+// ===== Приглашения =====
+(function initInvite() {
+  try {
+    const url = new URL(location.href);
+    const t = url.searchParams.get('invite');
+    if (t) {
+      INVITE_TOKEN = t;
+      localStorage.setItem('inviteToken', t);
+      fetch('/api/invite/activate', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({token: t, client_id: CLIENT_ID}) })
+        .then(r => r.json()).then(j => {
+          if (j && j.error) { showBanner('⚠ ' + j.error, '#EF4444'); try { localStorage.removeItem('inviteToken'); } catch (e) {} INVITE_TOKEN = ''; }
+          else { showBanner('✅ Приглашение активировано', '#10B981'); }
+        }).catch(() => {});
+      try { url.searchParams.delete('invite'); history.replaceState(null, '', url.toString()); } catch (e) {}
+    } else {
+      const saved = localStorage.getItem('inviteToken');
+      if (saved) INVITE_TOKEN = saved;
+    }
+  } catch (e) {}
+})();
 
 // ===== PWA install banner =====
 function isStandaloneMode() { return window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true; }
@@ -1246,7 +1463,7 @@ async function loadData() {
 }
 async function submitOrderApi(order) {
   if (EDITING_ORDER) { const res = await fetch('/api/order/' + EDITING_ORDER.id, { method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(order) }); return await res.json(); }
-  const res = await fetch('/api/order', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ city: order.city, order: order, client_id: CLIENT_ID }) });
+  const res = await fetch('/api/order', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ city: order.city, order: order, client_id: CLIENT_ID, invite_token: INVITE_TOKEN || '' }) });
   return await res.json();
 }
 function getService(id) { return DATA.services.find(s => s.id === id); }
@@ -1606,7 +1823,7 @@ function renderClient() {
   const calc = calcTotal();
   html += '<div class="card"><h3><span class="step-num">4</span>Контакты</h3>';
   html += '<div class="field"><label>Имя *</label><input type="text" value="' + escapeHtml(CLIENT.name) + '" onchange="handleNameChange(this.value)"></div>';
-  html += '<div class="field"><label>Телефон *</label><input type="tel" value="' + escapeHtml(CLIENT.phone) + '" oninput="onPhoneInput(this)" placeholder="+7 (999) 000-00-00"></div>';
+  html += '<div class="field"><label>Телефон *</label><input type="tel" value="' + escapeHtml(CLIENT.phone) + '" oninput="onPhoneInput(this)" onchange="checkBlockedAndShow()" placeholder="+7 (999) 000-00-00"></div>';
   html += '<div class="field"><label>Адрес *</label><input type="text" list="addrList" value="' + escapeHtml(CLIENT.address) + '" onchange="handleAddressChange(this.value)"><datalist id="addrList"></datalist></div>';
   html += renderAddressDatalist();
   if (s.show_address_comment) html += '<div class="field"><label>Комментарий к адресу</label><input type="text" value="' + escapeHtml(CLIENT.addressComment) + '" onchange="handleAddressComment(this.value)" placeholder="Код на калитке, как найти дом..."></div>';
@@ -1628,6 +1845,7 @@ function renderClient() {
   if (calc.minApplied) html += '<div class="info-row"><span>Применена минимальная сумма: ' + DATA.min_order + ' ₽</span><span></span></div>';
   if (calc.fee > 0) html += '<div class="info-row"><span>Выезд в ' + escapeHtml(CLIENT.city) + '</span><span>+' + calc.fee + ' ₽</span></div>';
   html += '<div class="info-row total"><span>Итого</span><span>' + calc.total + ' ₽</span></div></div>';
+  html += '<div id="blockedNotice" class="info-box" style="display:none;background:var(--red-bg);color:var(--red-text);"></div>';
   html += '<button class="btn" style="width:100%;margin-top:12px;" onclick="submitOrder()">' + (EDITING_ORDER ? 'Сохранить изменения' : 'Оформить заявку') + '</button>';
   if (EDITING_ORDER) html += '<button class="btn btn-outline" style="width:100%;margin-top:8px;" onclick="cancelEdit()">Отмена</button>';
   html += '</div>';
@@ -1636,6 +1854,18 @@ function renderClient() {
   document.getElementById('clientView').innerHTML = html;
   saveDraft();
   loadMyOrders();
+  checkBlockedAndShow();
+}
+async function checkBlockedAndShow() {
+  const el = document.getElementById('blockedNotice'); if (!el) return;
+  const phone = CLIENT.phone || '';
+  if (phoneDigits(phone).length < 5) { el.style.display = 'none'; return; }
+  try {
+    const res = await fetch('/api/check-blocked?phone=' + encodeURIComponent(phone));
+    const j = await res.json();
+    if (j.blocked) { el.style.display = 'block'; el.innerHTML = '🚫 <b>Вы заблокированы.</b> Причина: ' + escapeHtml(j.reason || 'нарушение правил'); }
+    else el.style.display = 'none';
+  } catch (e) {}
 }
 function renderAddressDatalist() {
   try {
@@ -1901,6 +2131,8 @@ const ADMIN_TABS = [
   {id: 'city_schedule', label: 'По сёлам', icon: '📍', primary: false},
   {id: 'reviews', label: 'Отзывы', icon: '⭐', primary: false},
   {id: 'stats', label: 'Статистика', icon: '📊', primary: false},
+  {id: 'invites', label: 'Приглашения', icon: '🔗', primary: false},
+  {id: 'blocked', label: 'Блокировки', icon: '🚫', primary: false},
   {id: 'settings', label: 'Настройки', icon: '⚙️', primary: false},
 ];
 function renderAdminMenu() {
@@ -1953,11 +2185,13 @@ function renderAdmin() {
   else if (ADMIN.tab === 'chat') html += renderAdminChatsTab();
   else if (ADMIN.tab === 'reviews') html += renderAdminReviews();
   else if (ADMIN.tab === 'stats') html += renderAdminStats();
+  else if (ADMIN.tab === 'invites') html += renderAdminInvites();
+  else if (ADMIN.tab === 'blocked') html += renderAdminBlocked();
   else if (ADMIN.tab === 'settings') html += renderAdminSettings();
   document.getElementById('adminView').innerHTML = html;
   if (ADMIN.tab === 'chat') renderAdminChatsMsgs();
 }
-async function manualRefresh() { ADMIN.stats = null; await loadData(); renderAdmin(); }
+async function manualRefresh() { ADMIN.stats = null; ADMIN_INVITES = null; ADMIN_BLOCKED = null; await loadData(); renderAdmin(); }
 function startAdminPoll() {
   if (ADMIN.pollTimer) clearInterval(ADMIN.pollTimer);
   ADMIN.pollTimer = setInterval(async () => {
@@ -2031,6 +2265,7 @@ function renderAdminOrders() {
     if (st === 'pending') { actionsHtml += '<button class="btn btn-green btn-sm" onclick="confirmOrder(' + o.id + ')">✓ Подтвердить</button><button class="btn btn-red btn-sm" onclick="rejectOrder(' + o.id + ')">Отклонить</button>'; }
     else if (st === 'confirmed') { actionsHtml += '<button class="btn btn-green btn-sm" onclick="markDone(' + o.id + ')">✓ Выполнено</button><button class="btn btn-sm" onclick="openMoveOrder(' + o.id + ')">Перенести</button><button class="btn btn-red btn-sm" onclick="rejectOrder(' + o.id + ')">Отменить</button>'; }
     else { actionsHtml += '<button class="btn btn-red btn-sm" onclick="deleteOrder(' + o.id + ')">Удалить</button>'; }
+    if (o.phone) actionsHtml += '<button class="btn btn-sm btn-gray" onclick="blockPhonePrompt(\'' + escapeHtml(o.phone) + '\', \'' + escapeHtml(o.name || '') + '\')">🚫 Заблокировать</button>';
     actionsHtml += '</div>';
     const travelH = o.travel_hours != null ? parseFloat(o.travel_hours) : 0.5;
     const beforeStart = parseFloat(o.start_hour) - travelH;
@@ -2049,6 +2284,106 @@ function renderAdminOrders() {
     html += '</div>';
   });
   return html;
+}
+function blockPhonePrompt(phone, name) {
+  const reason = prompt('Заблокировать телефон ' + phone + (name ? ' (' + name + ')' : '') + '?\nПричина (необязательно):', 'нарушение правил');
+  if (reason === null) return;
+  blockPhone(phone, name || '', reason || '');
+}
+async function blockPhone(phone, name, reason) {
+  const res = await fetch('/api/blocked', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({phone, name, reason}) });
+  const j = await res.json();
+  if (j.error) { alert(j.error); return; }
+  ADMIN_BLOCKED = null;
+  showBanner('🚫 Телефон заблокирован: ' + phone, '#EF4444');
+  renderAdmin();
+}
+async function unblockPhone(phone) {
+  if (!confirm('Разблокировать ' + phone + '?')) return;
+  await fetch('/api/blocked/remove', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({phone}) });
+  ADMIN_BLOCKED = null;
+  showBanner('✅ Разблокировано: ' + phone, '#10B981');
+  renderAdmin();
+}
+function renderAdminBlocked() {
+  let html = '<div class="card"><h4>Заблокированные телефоны</h4>';
+  html += '<div style="font-size:13px;color:var(--text-muted);margin-bottom:10px;">Заблокированный телефон не может оформить заявку, изменить её, оставить отзыв или написать в чат.</div>';
+  html += '<div class="row" style="margin-bottom:10px;flex-wrap:wrap;"><input type="tel" id="blockPhoneInput" placeholder="+7 (999) 000-00-00" style="min-width:160px;"><input type="text" id="blockReasonInput" placeholder="Причина" style="min-width:120px;"><button class="btn btn-red" onclick="addBlockFromTab()">🚫 Заблокировать</button></div>';
+  html += '</div>';
+  if (!ADMIN_BLOCKED) {
+    fetch('/api/blocked').then(r => r.json()).then(j => { ADMIN_BLOCKED = j.blocked || []; renderAdmin(); }).catch(() => {});
+    return html + '<div class="card">Загрузка...</div>';
+  }
+  if (!ADMIN_BLOCKED.length) return html + '<div class="card">Заблокированных нет</div>';
+  html += '<div class="card">';
+  ADMIN_BLOCKED.forEach(b => {
+    html += '<div class="order-card">';
+    html += '<div class="order-head"><div class="order-num">🚫 ' + escapeHtml(b.phone || '') + '</div><div class="order-date">' + escapeHtml(b.created || '') + '</div></div>';
+    if (b.name) html += '<div class="order-line">Имя: <b>' + escapeHtml(b.name) + '</b></div>';
+    if (b.reason) html += '<div class="order-line">Причина: ' + escapeHtml(b.reason) + '</div>';
+    html += '<div class="order-actions"><button class="btn btn-green btn-sm" onclick="unblockPhone(\'' + escapeHtml(b.phone || '') + '\')">✓ Разблокировать</button></div>';
+    html += '</div>';
+  });
+  html += '</div>';
+  return html;
+}
+async function addBlockFromTab() {
+  const pEl = document.getElementById('blockPhoneInput'); const rEl = document.getElementById('blockReasonInput');
+  const phone = pEl ? pEl.value.trim() : ''; const reason = rEl ? rEl.value.trim() : '';
+  if (phoneDigits(phone).length < 5) { alert('Введите телефон'); return; }
+  await blockPhone(phone, '', reason);
+}
+function renderAdminInvites() {
+  let html = '<div class="card"><h4>Приглашения</h4>';
+  html += '<div style="font-size:13px;color:var(--text-muted);margin-bottom:10px;">Одноразовая ссылка для клиента. После первого входа она сгорает — передать её другому уже не получится. Общая ссылка / остаётся открытой.</div>';
+  html += '<div class="row" style="margin-bottom:10px;"><input type="text" id="inviteNote" placeholder="Комментарий (имя клиента)" maxlength="100"><button class="btn" onclick="createInvite()">+ Создать</button></div>';
+  html += '</div>';
+  if (!ADMIN_INVITES) {
+    fetch('/api/invites').then(r => r.json()).then(j => { ADMIN_INVITES = j.invites || []; renderAdmin(); }).catch(() => {});
+    return html + '<div class="card">Загрузка...</div>';
+  }
+  const list = [...ADMIN_INVITES].sort((a,b) => (b.created||'').localeCompare(a.created||''));
+  if (!list.length) return html + '<div class="card">Приглашений пока нет</div>';
+  html += '<div class="card">';
+  list.forEach(inv => {
+    const link = location.origin + '/?invite=' + encodeURIComponent(inv.token);
+    const used = !!inv.used;
+    html += '<div class="order-card">';
+    html += '<div class="order-head"><div class="order-num">' + (used ? 'Использовано' : 'Активно') + '</div>';
+    html += '<div class="order-date">' + (inv.created || '') + '</div></div>';
+    if (inv.note) html += '<div class="order-line">Комментарий: <b>' + escapeHtml(inv.note) + '</b></div>';
+    html += '<div class="order-line" style="word-break:break-all;">Ссылка: <code style="font-size:12px;">' + escapeHtml(link) + '</code></div>';
+    if (used) html += '<div class="order-line" style="color:var(--text-muted);">Использовано: ' + escapeHtml(inv.used_at || '') + ' (' + escapeHtml(inv.used_client_id || '') + ')</div>';
+    html += '<div class="order-actions">';
+    if (!used) {
+      html += '<button class="btn btn-sm" onclick="copyInviteLink(\'' + escapeHtml(inv.token) + '\')">📋 Копировать</button>';
+      html += '<button class="btn btn-red btn-sm" onclick="revokeInvite(\'' + escapeHtml(inv.token) + '\')">Отозвать</button>';
+    }
+    html += '</div></div>';
+  });
+  html += '</div>';
+  return html;
+}
+async function createInvite() {
+  const el = document.getElementById('inviteNote');
+  const note = el ? el.value.trim() : '';
+  const res = await fetch('/api/invites', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({note}) });
+  const j = await res.json();
+  if (j.error) { alert(j.error); return; }
+  ADMIN_INVITES = null;
+  renderAdmin();
+}
+async function revokeInvite(token) {
+  if (!confirm('Отозвать приглашение? Ссылка перестанет работать.')) return;
+  await fetch('/api/invites/' + encodeURIComponent(token) + '/revoke', { method: 'POST' });
+  ADMIN_INVITES = null;
+  renderAdmin();
+}
+function copyInviteLink(token) {
+  const link = location.origin + '/?invite=' + encodeURIComponent(token);
+  try {
+    navigator.clipboard.writeText(link).then(() => showBanner('✅ Ссылка скопирована', '#10B981')).catch(() => prompt('Скопируйте ссылку:', link));
+  } catch (e) { prompt('Скопируйте ссылку:', link); }
 }
 function renderAdminCitySchedule() {
   const cs = DATA.city_schedule || {};
@@ -2106,7 +2441,10 @@ function renderAdminReviews() {
     html += '<div class="order-date">' + (r.name || '') + ' | ' + (r.city || '') + ' | заявка #' + (r.order_number || '') + '</div></div>';
     if (r.text) html += '<div class="order-line">' + escapeHtml(r.text) + '</div>';
     if (r.photos && r.photos.length) { html += '<div class="admin-photos">'; r.photos.forEach(p => { html += '<div class="thumb"><img src="' + p + '" onclick="openLightbox(this.src)"></div>'; }); html += '</div>'; }
-    html += '<div class="order-actions"><button class="btn btn-red btn-sm" onclick="deleteReview(' + r.id + ')">Удалить</button></div>';
+    html += '<div class="order-actions">';
+    html += '<button class="btn btn-red btn-sm" onclick="deleteReview(' + r.id + ')">Удалить</button>';
+    if (r.phone) html += '<button class="btn btn-sm btn-gray" onclick="blockPhonePrompt(\'' + escapeHtml(r.phone) + '\', \'' + escapeHtml(r.name || '') + '\')">🚫 Заблокировать</button>';
+    html += '</div>';
     html += '</div>';
   });
   html += '</div>';
@@ -2217,6 +2555,7 @@ function renderAdminChatsTab() {
     if (order) html += '<div class="change-item">📋 Заявка #' + order.number + ': ' + fmtDate(order.date) + ' ' + fmtTime(order.start_hour) + '–' + fmtTime(order.end_hour) + ' (' + order.status + ')</div>';
     html += '<div class="chat-box"><div class="chat-msgs" id="chatMsgs_' + escapeHtml(c.client_id) + '"></div>';
     html += '<div class="chat-input-row"><input type="text" id="chatInput_' + escapeHtml(c.client_id) + '" placeholder="Ответить..."><button class="btn btn-sm" onclick="sendAdminSupportMsg(\'' + escapeHtml(c.client_id) + '\')">Отправить</button></div></div>';
+    if (c.phone) html += '<div class="order-actions"><button class="btn btn-sm btn-gray" onclick="blockPhonePrompt(\'' + escapeHtml(c.phone) + '\', \'' + escapeHtml(c.name || '') + '\')">🚫 Заблокировать</button></div>';
     html += '</div>';
   });
   html += '</div>';
@@ -2392,7 +2731,7 @@ async function loadSupportMsgs() {
     if ((d.messages || []).length > oldCount && oldCount > 0) { const last = d.messages[d.messages.length - 1]; if (last.sender === 'admin') { beep(); showBanner('💬 Ответ поддержки', '#3B82F6'); sysNotify('Ответ поддержки', last.text); } }
   } catch (e) {}
 }
-async function sendSupportMsg() { const inp = document.getElementById('supportInput'); if (!inp) return; const text = inp.value.trim(); if (!text) return; inp.value = ''; await fetch('/api/support/send', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({client_id: CLIENT_ID, text: text, sender: 'client', name: CLIENT.name || '', phone: CLIENT.phone || ''}) }); await loadSupportMsgs(); }
+async function sendSupportMsg() { const inp = document.getElementById('supportInput'); if (!inp) return; const text = inp.value.trim(); if (!text) return; inp.value = ''; const res = await fetch('/api/support/send', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({client_id: CLIENT_ID, text: text, sender: 'client', name: CLIENT.name || '', phone: CLIENT.phone || ''}) }); const j = await res.json(); if (j.error) { alert(j.error); return; } await loadSupportMsgs(); }
 function startSupportPoll() { if (SUPPORT_POLL) clearInterval(SUPPORT_POLL); SUPPORT_POLL = setInterval(() => { if (!IS_ADMIN && document.getElementById('supportChatMsgs')) loadSupportMsgs(); }, 5000); }
 
 async function exportSettings() {
