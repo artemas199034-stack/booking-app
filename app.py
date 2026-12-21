@@ -2,12 +2,15 @@
 # Заказ услуг — Flask + PWA (полный файл)
 # ----------------------------------------------------------------------------
 # ВРЕМЯ: сетка 5:00…23:00 шаг 0.5; travel_hours — одно поле, до и после;
-#        старт 5:00 разрешён (дорога до может быть < 5:00); end + T <= 23;
-#        дорога — резерв (не оплачивается); в смете про дорогу не пишем;
-#        выезд (city.fee) — оплачивается отдельно.
+#        старт 5:00 разрешён; end + T <= 23; дорога — резерв (не оплачивается);
+#        в смете про дорогу не пишем; выезд (city.fee) — оплачивается отдельно.
 # ПРИГЛАШЕНИЯ: /?invite=ТОКЕН; max_uses; вкладка «Приглашения».
 # ДОСТУП: settings.public_access; иначе — экран «Доступ только по приглашению».
 # БЛОКИРОВКА: по телефону (blocked).
+# ПО СЁЛАМ: по умолчанию всё ЗАКРЫТО (красное), клик → ОТКРЫТО (синее);
+#           получасы (0.5); пусто у села = всё закрыто (при вкл. ограничении).
+# ДАТА ПОВЕРХ НЕДЕЛЬНОГО ГРАФИКА: 'open' в schedule[date] перебивает
+#           weekly_schedule и city_schedule (но не заявки).
 # УСТАНОВКА: баннер + постоянная кнопка «📲 Установить» в админке.
 # ============================================================================
 
@@ -415,7 +418,7 @@ def manifest_admin():
 @app.route('/sw.js')
 def sw():
     js = (
-        "const CACHE = 'app-v6';\n"
+        "const CACHE = 'app-v7';\n"
         "self.addEventListener('install', e => {\n"
         "  e.waitUntil(caches.open(CACHE).then(c => c.addAll(['/', '/manifest.json', '/icon-client.svg']).catch(()=>{})));\n"
         "  self.skipWaiting();\n"
@@ -1603,14 +1606,15 @@ function multiplierFor(hour, day, date) {
   return m;
 }
 function getSlotStatusById(id) { return (DATA.slot_statuses || []).find(s => s.id === id); }
+// По сёлам: по умолчанию всё ЗАКРЫТО (красное), отмеченные часы — ОТКРЫТЫ (синие).
 function isCityScheduleBlocked(date, hour, clientCity) {
   const s = DATA.settings || {};
   if (!s.city_schedule_enabled) return false;
   const cs = DATA.city_schedule || {};
   const key = 'd' + dayOfWeek(date);
+  const h = Math.round(hour * 2) / 2;
   const clientHours = (cs[clientCity] || {})[key] || [];
-  if (!clientHours.length) return false;
-  return !clientHours.includes(Math.floor(hour));
+  return !clientHours.includes(h);
 }
 function orderInterval(o) {
   const sh = parseFloat(o.start_hour || 0), eh = parseFloat(o.end_hour || 0);
@@ -1620,6 +1624,7 @@ function orderInterval(o) {
 function getDaySlots(date, clientCity) {
   const day = dayOfWeek(date); const result = {};
   for (const h of SLOT_KEYS) result[h] = {type: 'free'};
+  // 1) постоянный график (недельный) — база
   const wk = 'd' + day;
   if (DATA.weekly_schedule && DATA.weekly_schedule[wk]) {
     for (const h of SLOT_KEYS) {
@@ -1629,21 +1634,31 @@ function getDaySlots(date, clientCity) {
       }
     }
   }
+  // 2) дата перебивает недельный график ('closed' — закрыть, 'open' — открыть)
   if (DATA.schedule && DATA.schedule[date]) {
     const sc = DATA.schedule[date];
     for (const h of SLOT_KEYS) {
       const intH = Math.floor(h);
       const keyExact = (h === intH) ? String(intH) : String(h);
       const v = sc[keyExact] !== undefined ? sc[keyExact] : sc[intH];
-      if (v === 'closed') result[h] = {type: 'closed', statusId: sc[intH + '_status'] || null};
-      else if (v && v.statusId) result[h] = {type: 'closed', statusId: v.statusId};
+      if (v === 'open') {
+        result[h] = {type: 'free'};
+      } else if (v === 'closed') {
+        result[h] = {type: 'closed', statusId: sc[intH + '_status'] || null};
+      } else if (v && v.statusId) {
+        result[h] = {type: 'closed', statusId: v.statusId};
+      }
     }
   }
+  // 3) по сёлам — только для не перебитых датой как 'open'
   if (clientCity) {
     for (const h of SLOT_KEYS) {
-      if (result[h].type === 'free' && isCityScheduleBlocked(date, h, clientCity)) result[h] = {type: 'closed', statusId: null};
+      if (result[h].type === 'free' && isCityScheduleBlocked(date, h, clientCity)) {
+        result[h] = {type: 'closed', statusId: null};
+      }
     }
   }
+  // 4) заявки — всегда поверх
   (DATA.orders || []).forEach(o => {
     if (o.date === date && o.id !== (EDITING_ORDER ? EDITING_ORDER.id : -1)) {
       const iv = orderInterval(o);
@@ -2511,7 +2526,7 @@ function copyInviteLink(token) {
 function renderAdminCitySchedule() {
   const cs = DATA.city_schedule || {};
   let html = '<div class="card"><h4>Расписание по сёлам</h4>';
-  html += '<div style="font-size:13px;color:var(--text-muted);margin-bottom:10px;">Отметьте часы, когда вы работаете <b>в этом селе</b>. Клиенты этого села смогут выбрать только эти часы. Если у села ничего не отмечено — ограничение для него не действует.</div>';
+  html += '<div style="font-size:13px;color:var(--text-muted);margin-bottom:10px;">Красные плитки — <b>закрыто</b> для этого села. Нажмите на плитку, чтобы <b>открыть</b> час (станет синей). Клиенты этого села смогут выбрать только синие часы.</div>';
   html += '<label class="toggle-label"><input type="checkbox"' + ((DATA.settings || {}).city_schedule_enabled ? ' checked' : '') + ' onchange="DATA.settings.city_schedule_enabled=this.checked;saveData()"><span>Включить ограничение по сёлам</span></label>';
   html += '<div class="field"><label>Село</label><select onchange="ADMIN.citySchedCity=this.value;renderAdmin()">';
   DATA.cities.forEach(c => { html += '<option value="' + escapeHtml(c.name) + '"' + (c.name === ADMIN.citySchedCity ? ' selected' : '') + '>' + escapeHtml(c.name) + '</option>'; });
@@ -2520,15 +2535,19 @@ function renderAdminCitySchedule() {
   const dayNames = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'];
   const dayOrder = [1, 2, 3, 4, 5, 6, 0];
   dayOrder.forEach((dn, idx) => { html += '<button class="' + (ADMIN.citySchedDay === dn ? 'active' : '') + '" onclick="ADMIN.citySchedDay=' + dn + ';renderAdmin()">' + dayNames[idx] + '</button>'; });
-  html += '</div><div class="slots-grid">';
+  html += '</div>';
+  html += '<div class="order-actions" style="margin-bottom:10px;"><button class="btn btn-sm" onclick="openAllCityDay()">Открыть всё</button><button class="btn btn-red btn-sm" onclick="closeAllCityDay()">Закрыть всё</button></div>';
+  html += '<div class="slots-grid">';
   const key = ADMIN.citySchedCity || (DATA.cities[0]?.name || '');
   const cityDays = cs[key] || {};
   const hours = cityDays['d' + ADMIN.citySchedDay] || [];
   for (const h of SLOT_KEYS) {
-    const active = hours.includes(Math.floor(h));
-    html += '<div class="slot ' + (active ? 'selected' : '') + '" onclick="toggleCitySchedule(\'' + escapeHtml(key) + '\',' + ADMIN.citySchedDay + ',' + Math.floor(h) + ')">' + fmtTime(h) + '</div>';
+    const active = hours.includes(h);
+    html += '<div class="slot ' + (active ? 'selected' : 'closed') + '" onclick="toggleCitySchedule(\'' + escapeHtml(key) + '\',' + ADMIN.citySchedDay + ',' + h + ')">' + fmtTime(h) + '</div>';
   }
-  html += '</div></div>';
+  html += '</div>';
+  html += '<div class="info-box" style="font-size:13px;margin-top:8px;">Открыто часов: <b>' + hours.length + '</b> из ' + SLOT_KEYS.length + '</div>';
+  html += '</div>';
   return html;
 }
 async function toggleCitySchedule(cityName, day, hour) {
@@ -2536,9 +2555,24 @@ async function toggleCitySchedule(cityName, day, hour) {
   if (!DATA.city_schedule[cityName]) DATA.city_schedule[cityName] = {};
   const k = 'd' + day;
   if (!DATA.city_schedule[cityName][k]) DATA.city_schedule[cityName][k] = [];
+  const h = Math.round(hour * 2) / 2;
   const arr = DATA.city_schedule[cityName][k];
-  const idx = arr.indexOf(hour);
-  if (idx >= 0) arr.splice(idx, 1); else arr.push(hour);
+  const idx = arr.indexOf(h);
+  if (idx >= 0) arr.splice(idx, 1); else arr.push(h);
+  await saveData(); renderAdmin();
+}
+async function openAllCityDay() {
+  const key = ADMIN.citySchedCity || (DATA.cities[0]?.name || '');
+  if (!DATA.city_schedule) DATA.city_schedule = {};
+  if (!DATA.city_schedule[key]) DATA.city_schedule[key] = {};
+  DATA.city_schedule[key]['d' + ADMIN.citySchedDay] = SLOT_KEYS.slice();
+  await saveData(); renderAdmin();
+}
+async function closeAllCityDay() {
+  const key = ADMIN.citySchedCity || (DATA.cities[0]?.name || '');
+  if (!DATA.city_schedule) DATA.city_schedule = {};
+  if (!DATA.city_schedule[key]) DATA.city_schedule[key] = {};
+  DATA.city_schedule[key]['d' + ADMIN.citySchedDay] = [];
   await saveData(); renderAdmin();
 }
 function renderAdminStats() {
@@ -2603,12 +2637,12 @@ function renderAdminSchedule() {
   html += '</div></div>';
   return html;
 }
-async function toggleSlot(hour) { const dateKey = ADMIN.scheduleDate; if (!DATA.schedule) DATA.schedule = {}; if (!DATA.schedule[dateKey]) DATA.schedule[dateKey] = {}; const key = hour === Math.floor(hour) ? String(Math.floor(hour)) : String(hour); const cur = DATA.schedule[dateKey][key]; if (cur === 'closed') { delete DATA.schedule[dateKey][key]; delete DATA.schedule[dateKey][Math.floor(hour) + '_status']; } else { DATA.schedule[dateKey][key] = 'closed'; } await saveData(); renderAdmin(); }
-async function openAll() { if (!DATA.schedule) DATA.schedule = {}; DATA.schedule[ADMIN.scheduleDate] = {}; await saveData(); renderAdmin(); }
+async function toggleSlot(hour) { const dateKey = ADMIN.scheduleDate; if (!DATA.schedule) DATA.schedule = {}; if (!DATA.schedule[dateKey]) DATA.schedule[dateKey] = {}; const key = hour === Math.floor(hour) ? String(Math.floor(hour)) : String(hour); const cur = DATA.schedule[dateKey][key]; if (cur === 'closed' || (cur && cur.statusId)) { DATA.schedule[dateKey][key] = 'open'; delete DATA.schedule[dateKey][Math.floor(hour) + '_status']; } else { DATA.schedule[dateKey][key] = 'closed'; } await saveData(); renderAdmin(); }
+async function openAll() { if (!DATA.schedule) DATA.schedule = {}; DATA.schedule[ADMIN.scheduleDate] = {}; for (let h = 5; h <= 23; h += 0.5) { const key = h === Math.floor(h) ? String(Math.floor(h)) : String(h); DATA.schedule[ADMIN.scheduleDate][key] = 'open'; } await saveData(); renderAdmin(); }
 async function closeAll() { if (!DATA.schedule) DATA.schedule = {}; DATA.schedule[ADMIN.scheduleDate] = {}; for (let h = 5; h <= 23; h += 0.5) { const key = h === Math.floor(h) ? String(Math.floor(h)) : String(h); DATA.schedule[ADMIN.scheduleDate][key] = 'closed'; } await saveData(); renderAdmin(); }
 function openSlotStatusMenu(hour) { const statuses = DATA.slot_statuses || []; let html = '<div class="modal-bg" onclick="closeModal(event)"><div class="modal" onclick="event.stopPropagation()"><h3>Слот ' + fmtTime(hour) + '</h3>'; statuses.forEach(s => { html += '<button class="btn btn-outline" style="text-align:left;margin-bottom:6px;" onclick="applySlotStatus(' + hour + ', \'' + s.id + '\')">' + escapeHtml(s.label) + '</button>'; }); html += '<button class="btn btn-gray" style="width:100%;margin-bottom:8px;" onclick="removeSlotStatus(' + hour + ')">Открыть</button><button class="btn btn-outline" style="width:100%;" onclick="closeModal()">Отмена</button></div></div>'; document.getElementById('modalRoot').innerHTML = html; }
 async function applySlotStatus(hour, statusId) { if (!DATA.schedule) DATA.schedule = {}; if (!DATA.schedule[ADMIN.scheduleDate]) DATA.schedule[ADMIN.scheduleDate] = {}; const key = hour === Math.floor(hour) ? String(Math.floor(hour)) : String(hour); DATA.schedule[ADMIN.scheduleDate][key] = 'closed'; DATA.schedule[ADMIN.scheduleDate][Math.floor(hour) + '_status'] = statusId; await saveData(); closeModal(); renderAdmin(); }
-async function removeSlotStatus(hour) { if (DATA.schedule && DATA.schedule[ADMIN.scheduleDate]) { const key = hour === Math.floor(hour) ? String(Math.floor(hour)) : String(hour); delete DATA.schedule[ADMIN.scheduleDate][key]; delete DATA.schedule[ADMIN.scheduleDate][Math.floor(hour) + '_status']; } await saveData(); closeModal(); renderAdmin(); }
+async function removeSlotStatus(hour) { if (!DATA.schedule) DATA.schedule = {}; if (!DATA.schedule[ADMIN.scheduleDate]) DATA.schedule[ADMIN.scheduleDate] = {}; const key = hour === Math.floor(hour) ? String(Math.floor(hour)) : String(hour); DATA.schedule[ADMIN.scheduleDate][key] = 'open'; delete DATA.schedule[ADMIN.scheduleDate][Math.floor(hour) + '_status']; await saveData(); closeModal(); renderAdmin(); }
 function closeModal(e) { if (e && e.target !== e.currentTarget) return; document.getElementById('modalRoot').innerHTML = ''; }
 function openMoveOrder(orderId) { const o = DATA.orders.find(x => x.id === orderId); if (!o) return; MOVE_ORDER = {orderId: orderId, date: o.date, city: o.city, startHour: o.start_hour}; renderMoveModal(); }
 function renderMoveModal() {
