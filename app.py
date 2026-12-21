@@ -5,11 +5,10 @@
 #        старт 5:00 разрешён (дорога до может быть < 5:00); end + T <= 23;
 #        дорога — резерв (не оплачивается); в смете про дорогу не пишем;
 #        выезд (city.fee) — оплачивается отдельно.
-# ПРИГЛАШЕНИЯ: одноразовые/многоразовые /?invite=ТОКЕН; max_uses;
-#        вкладка «Приглашения» в админке.
-# ДОСТУП: settings.public_access — если false, без приглашения экран
-#        «Доступ только по приглашению» (старых клиентов пускаем по телефону).
+# ПРИГЛАШЕНИЯ: /?invite=ТОКЕН; max_uses; вкладка «Приглашения».
+# ДОСТУП: settings.public_access; иначе — экран «Доступ только по приглашению».
 # БЛОКИРОВКА: по телефону (blocked).
+# УСТАНОВКА: баннер + постоянная кнопка «📲 Установить» в админке.
 # ============================================================================
 
 import os, json, io, time, secrets, threading, datetime
@@ -141,7 +140,6 @@ def migrate_data(data):
         default_s = get_default_data()["settings"]
         for k, v in default_s.items():
             if k not in data["settings"]: data["settings"][k] = v; changed = True
-    # нормализуем приглашения
     for inv in data.get("invites", []):
         if "max_uses" not in inv: inv["max_uses"] = 1; changed = True
         if "uses" not in inv:
@@ -417,7 +415,7 @@ def manifest_admin():
 @app.route('/sw.js')
 def sw():
     js = (
-        "const CACHE = 'app-v5';\n"
+        "const CACHE = 'app-v6';\n"
         "self.addEventListener('install', e => {\n"
         "  e.waitUntil(caches.open(CACHE).then(c => c.addAll(['/', '/manifest.json', '/icon-client.svg']).catch(()=>{})));\n"
         "  self.skipWaiting();\n"
@@ -565,7 +563,6 @@ def api_check_blocked():
 
 @app.route('/api/check-access', methods=['GET'])
 def api_check_access():
-    """Проверка доступа клиента: public_access или валидное приглашение/старый клиент."""
     data = load_data()
     s = data.get("settings") or {}
     if s.get("public_access", True):
@@ -583,7 +580,6 @@ def api_check_access():
                 return jsonify({"allowed": True, "reason": "invite-repeat"})
             if uses < max_uses:
                 return jsonify({"allowed": True, "reason": "invite"})
-    # старый клиент: есть заявка с таким client_id или телефоном
     d = _digits(phone)
     for o in data.get("orders", []):
         if client_id and o.get("client_id") == client_id:
@@ -816,7 +812,6 @@ def check_order_conflicts(data, date, start_hour, end_hour, travel_hours=0, excl
 
 
 def _access_allowed_for_order(data, body, order):
-    """Проверка доступа при public_access=false."""
     s = data.get("settings") or {}
     if s.get("public_access", True):
         return True, None
@@ -1372,6 +1367,8 @@ select:focus, input:focus, textarea:focus { border-color:var(--accent); }
 .legend-row span { display:inline-flex; align-items:center; gap:4px; }
 .legend-dot { width:12px; height:12px; border-radius:3px; display:inline-block; }
 .ld-free { background:#A7F3D0; } .ld-busy { background:#FCA5A5; } .ld-travel { background:#FDE68A; } .ld-closed { background:#E5E7EB; } .ld-past { background:#9CA3AF; }
+.admin-install-btn { display:flex; gap:8px; align-items:center; padding:10px 12px; border-radius:10px; border:1px solid var(--border); background:var(--card); color:var(--text); font-size:14px; font-weight:600; cursor:pointer; text-align:left; }
+.admin-install-btn:hover { background:var(--bg); }
 @media (max-width: 859px) {
   .sidebar { display:none; }
   .menu-btn { display:flex; }
@@ -1443,7 +1440,6 @@ let INVITE_ACTIVATED = false;
 let ADMIN_INVITES = null;
 let ADMIN_BLOCKED = null;
 let ACCESS_ALLOWED = true;
-const INSTALL_DISMISS_KEY = 'installBannerDismissed';
 
 function getClientId() { let cid = localStorage.getItem('clientId'); if (!cid) { cid = 'c_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8); localStorage.setItem('clientId', cid); } return cid; }
 const CLIENT_ID = getClientId();
@@ -1491,12 +1487,14 @@ function initInvite() {
   } catch (e) { return Promise.resolve(); }
 }
 
-// ===== PWA install banner =====
+// ===== PWA install: баннер-предложение =====
 function isStandaloneMode() { return window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true; }
 function isIOS() { return /iPad|iPhone|iPod/.test(navigator.userAgent) && !window.MSStream; }
-function installBannerDismissed() { try { return localStorage.getItem(INSTALL_DISMISS_KEY) === '1'; } catch (e) { return false; } }
+function installBannerDismissed() {
+  try { return localStorage.getItem('installBannerDismissed_' + PAGE_MODE) === '1'; } catch (e) { return false; }
+}
 function hideInstallBanner() { const b = document.getElementById('installBanner'); if (b) b.remove(); }
-function dismissInstallBanner() { try { localStorage.setItem(INSTALL_DISMISS_KEY, '1'); } catch (e) {} hideInstallBanner(); }
+function dismissInstallBanner() { try { localStorage.setItem('installBannerDismissed_' + PAGE_MODE, '1'); } catch (e) {} hideInstallBanner(); }
 function showInstallBanner(mode) {
   if (isStandaloneMode()) return;
   if (installBannerDismissed()) return;
@@ -1515,11 +1513,29 @@ function showInstallBanner(mode) {
   document.body.appendChild(div);
 }
 window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); DEFERRED_INSTALL_PROMPT = e; showInstallBanner('prompt'); });
-window.addEventListener('appinstalled', () => { DEFERRED_INSTALL_PROMPT = null; try { localStorage.setItem(INSTALL_DISMISS_KEY, '1'); } catch (e) {} hideInstallBanner(); showBanner('✅ Приложение установлено', '#10B981'); });
+window.addEventListener('appinstalled', () => { DEFERRED_INSTALL_PROMPT = null; try { localStorage.setItem('installBannerDismissed_' + PAGE_MODE, '1'); } catch (e) {} hideInstallBanner(); showBanner('✅ Приложение установлено', '#10B981'); });
+function installHintText() {
+  if (isIOS()) return 'Чтобы установить приложение на iPhone:\n\n1. Нажмите «Поделиться» (квадрат со стрелкой вверх)\n2. Выберите «На экран „Домой“»\n3. Нажмите «Добавить»';
+  if (/Android/i.test(navigator.userAgent)) return 'Чтобы установить приложение:\n\n1. Нажмите меню браузера ⋮ (справа вверху)\n2. Выберите «Установить приложение» (или «Добавить на главный экран»)\n3. Подтвердите';
+  return 'Установка: в адресной строке браузера справа нажмите значок «Установить» (или меню ⋮ → «Установить приложение»).';
+}
 async function promptInstall() {
-  if (!DEFERRED_INSTALL_PROMPT) { alert('Установка недоступна автоматически.\n\n• Android/Chrome: меню ⋮ → «Установить приложение»\n• iPhone/Safari: Поделиться → «На экран „Домой“»'); return; }
-  DEFERRED_INSTALL_PROMPT.prompt();
-  try { const res = await DEFERRED_INSTALL_PROMPT.userChoice; if (res.outcome === 'accepted') { DEFERRED_INSTALL_PROMPT = null; hideInstallBanner(); } } catch (e) {}
+  if (isStandaloneMode()) { alert('✅ Приложение уже установлено (открыто как PWA).'); return; }
+  if (DEFERRED_INSTALL_PROMPT) {
+    DEFERRED_INSTALL_PROMPT.prompt();
+    try { const res = await DEFERRED_INSTALL_PROMPT.userChoice; if (res.outcome === 'accepted') { DEFERRED_INSTALL_PROMPT = null; hideInstallBanner(); showBanner('✅ Установлено', '#10B981'); } } catch (e) {}
+    return;
+  }
+  alert(installHintText());
+}
+async function adminInstall() {
+  if (isStandaloneMode()) { alert('✅ Админка уже установлена (открыто как PWA).'); return; }
+  if (DEFERRED_INSTALL_PROMPT) {
+    DEFERRED_INSTALL_PROMPT.prompt();
+    try { const res = await DEFERRED_INSTALL_PROMPT.userChoice; if (res.outcome === 'accepted') { DEFERRED_INSTALL_PROMPT = null; showBanner('✅ Установлено', '#10B981'); } } catch (e) {}
+    return;
+  }
+  alert(installHintText());
 }
 
 // ===== Очередь saveData =====
@@ -2236,19 +2252,22 @@ function renderAdminMenu() {
   const bottom = document.getElementById('bottomNav');
   const drawer = document.getElementById('adminDrawer');
   const tabHtml = (t) => '<button class="' + (ADMIN.tab === t.id ? 'active' : '') + '" onclick="switchAdminTab(\'' + t.id + '\')"><span>' + t.icon + '</span><span>' + t.label + '</span></button>';
+  const installBtn = '<button class="admin-install-btn" onclick="adminInstall()" title="Установить приложение"><span>📲</span><span>Установить приложение</span></button>';
   if (sidebar) sidebar.innerHTML = '<div class="sb-title">Админ-панель</div>' + ADMIN_TABS.map(tabHtml).join('') +
+    installBtn +
     '<button class="sb-logout" onclick="adminLogout()"><span>🚪</span><span>Выйти</span></button>';
+  if (drawer) {
+    drawer.innerHTML = '<div style="display:flex;justify-content:space-between;align-items:center;padding:4px 8px 12px;"><b>Меню</b><button style="background:none;border:none;color:var(--sidebar-text);font-size:22px;cursor:pointer;" onclick="closeAdminDrawer()">×</button></div>' +
+      ADMIN_TABS.map(tabHtml).join('') +
+      installBtn +
+      '<button class="sb-logout" onclick="adminLogout()"><span>🚪</span><span>Выйти</span></button>';
+  }
   if (bottom) {
     const prim = ADMIN_TABS.filter(t => t.primary);
     bottom.innerHTML = '<div class="bn-row">' +
       prim.map(t => '<button class="' + (ADMIN.tab === t.id ? 'active' : '') + '" onclick="switchAdminTab(\'' + t.id + '\')"><span class="ic">' + t.icon + '</span><span>' + t.label + '</span></button>').join('') +
       '<button class="' + (ADMIN_TABS.find(x => !x.primary && x.id === ADMIN.tab) ? 'active' : '') + '" onclick="openAdminDrawer()"><span class="ic">☰</span><span>Ещё</span></button>' +
       '</div>';
-  }
-  if (drawer) {
-    drawer.innerHTML = '<div style="display:flex;justify-content:space-between;align-items:center;padding:4px 8px 12px;"><b>Меню</b><button style="background:none;border:none;color:var(--sidebar-text);font-size:22px;cursor:pointer;" onclick="closeAdminDrawer()">×</button></div>' +
-      ADMIN_TABS.map(tabHtml).join('') +
-      '<button class="sb-logout" onclick="adminLogout()"><span>🚪</span><span>Выйти</span></button>';
   }
 }
 function openAdminDrawer() {
