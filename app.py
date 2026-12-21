@@ -5,12 +5,14 @@
 #        старт 5:00 разрешён (дорога до может быть < 5:00); end + T <= 23;
 #        дорога — резерв (не оплачивается); в смете про дорогу не пишем;
 #        выезд (city.fee) — оплачивается отдельно.
-# ПРИГЛАШЕНИЯ: одноразовые /?invite=ТОКЕН; вкладка «Приглашения» в админке.
-# БЛОКИРОВКА: по телефону (blocked). Заблокированный не может: создать
-#        заявку, изменить её, оставить отзыв, писать в чат.
+# ПРИГЛАШЕНИЯ: одноразовые/многоразовые /?invite=ТОКЕН; max_uses;
+#        вкладка «Приглашения» в админке.
+# ДОСТУП: settings.public_access — если false, без приглашения экран
+#        «Доступ только по приглашению» (старых клиентов пускаем по телефону).
+# БЛОКИРОВКА: по телефону (blocked).
 # ============================================================================
 
-import os, json, io, time, secrets, threading, datetime, re
+import os, json, io, time, secrets, threading, datetime
 from functools import wraps
 from flask import Flask, request, jsonify, redirect, make_response
 
@@ -104,7 +106,8 @@ def get_default_data():
             "autosave_service": True,
             "phone_for_call": "",
             "payment_options": "Наличные, Перевод",
-            "city_schedule_enabled": False
+            "city_schedule_enabled": False,
+            "public_access": True
         }
     }
 
@@ -138,6 +141,13 @@ def migrate_data(data):
         default_s = get_default_data()["settings"]
         for k, v in default_s.items():
             if k not in data["settings"]: data["settings"][k] = v; changed = True
+    # нормализуем приглашения
+    for inv in data.get("invites", []):
+        if "max_uses" not in inv: inv["max_uses"] = 1; changed = True
+        if "uses" not in inv:
+            inv["uses"] = 1 if inv.get("used") else 0; changed = True
+        if "used_client_ids" not in inv:
+            inv["used_client_ids"] = ([inv.get("used_client_id")] if inv.get("used_client_id") else []); changed = True
     for s in data.get("services", []):
         if "icon" not in s: s["icon"] = "🔧"; changed = True
         if "active" not in s: s["active"] = True; changed = True
@@ -354,7 +364,7 @@ def admin_required(fn):
 
 
 # ---------------------------------------------------------------------------
-# PWA: манифесты, SW, иконки
+# PWA
 # ---------------------------------------------------------------------------
 
 def _make_png_icon(size, bg, emoji_text):
@@ -407,7 +417,7 @@ def manifest_admin():
 @app.route('/sw.js')
 def sw():
     js = (
-        "const CACHE = 'app-v4';\n"
+        "const CACHE = 'app-v5';\n"
         "self.addEventListener('install', e => {\n"
         "  e.waitUntil(caches.open(CACHE).then(c => c.addAll(['/', '/manifest.json', '/icon-client.svg']).catch(()=>{})));\n"
         "  self.skipWaiting();\n"
@@ -553,6 +563,36 @@ def api_check_blocked():
     return jsonify({"blocked": False})
 
 
+@app.route('/api/check-access', methods=['GET'])
+def api_check_access():
+    """Проверка доступа клиента: public_access или валидное приглашение/старый клиент."""
+    data = load_data()
+    s = data.get("settings") or {}
+    if s.get("public_access", True):
+        return jsonify({"allowed": True, "reason": "public"})
+    invite_token = (request.args.get("invite") or "").strip()
+    client_id = (request.args.get("client_id") or "").strip()
+    phone = (request.args.get("phone") or "").strip()
+    if invite_token:
+        inv = next((x for x in data.get("invites", []) if x.get("token") == invite_token), None)
+        if inv:
+            used_ids = inv.get("used_client_ids") or []
+            uses = int(inv.get("uses") or 0)
+            max_uses = int(inv.get("max_uses") or 1)
+            if client_id and client_id in used_ids:
+                return jsonify({"allowed": True, "reason": "invite-repeat"})
+            if uses < max_uses:
+                return jsonify({"allowed": True, "reason": "invite"})
+    # старый клиент: есть заявка с таким client_id или телефоном
+    d = _digits(phone)
+    for o in data.get("orders", []):
+        if client_id and o.get("client_id") == client_id:
+            return jsonify({"allowed": True, "reason": "existing-client"})
+        if d and _digits(o.get("phone")) == d:
+            return jsonify({"allowed": True, "reason": "existing-phone"})
+    return jsonify({"allowed": False, "reason": "no-invite"})
+
+
 @app.route('/api/my-orders', methods=['GET'])
 def api_my_orders():
     cid = (request.args.get("client_id") or "").strip()
@@ -580,7 +620,7 @@ def api_my_orders():
 
 
 # ---------------------------------------------------------------------------
-# Приглашения (одноразовые)
+# Приглашения
 # ---------------------------------------------------------------------------
 
 @app.route('/api/invites', methods=['GET'])
@@ -595,9 +635,16 @@ def api_invites_list():
 def api_invites_create():
     body = request.get_json(silent=True) or {}
     note = (body.get("note") or "").strip()[:100]
+    try:
+        max_uses = int(body.get("max_uses") or 1)
+    except Exception:
+        max_uses = 1
+    if max_uses < 1: max_uses = 1
+    if max_uses > 10000: max_uses = 10000
     data = load_data()
-    inv = {"token": secrets.token_urlsafe(12), "note": note, "used": False,
-           "used_client_id": "", "created": now_iso(), "used_at": ""}
+    inv = {"token": secrets.token_urlsafe(12), "note": note,
+           "max_uses": max_uses, "uses": 0, "used_client_ids": [],
+           "used": False, "created": now_iso(), "used_at": ""}
     data.setdefault("invites", []).append(inv)
     save_data(data)
     return jsonify({"status": "ok", "invite": inv})
@@ -612,8 +659,8 @@ def api_invites_revoke(token):
     for inv in invites:
         if inv.get("token") == token:
             inv["used"] = True
+            inv["uses"] = int(inv.get("max_uses") or 1)
             inv["used_at"] = now_iso()
-            inv["used_client_id"] = inv.get("used_client_id") or "revoked"
             found = True
             break
     if not found: return jsonify({"error": "Не найдено"}), 404
@@ -632,17 +679,25 @@ def api_invite_activate():
     invites = data.get("invites", [])
     inv = next((x for x in invites if x.get("token") == token), None)
     if not inv: return jsonify({"error": "Приглашение не найдено"}), 404
-    if inv.get("used"): return jsonify({"error": "Приглашение уже использовано"}), 409
-    inv["used"] = True
-    inv["used_client_id"] = client_id
-    inv["used_at"] = now_iso()
+    used_ids = inv.get("used_client_ids") or []
+    max_uses = int(inv.get("max_uses") or 1)
+    uses = int(inv.get("uses") or 0)
+    if client_id in used_ids:
+        return jsonify({"status": "ok", "already": True})
+    if uses >= max_uses:
+        return jsonify({"error": "Приглашение уже использовано"}), 409
+    inv.setdefault("used_client_ids", []).append(client_id)
+    inv["uses"] = uses + 1
+    if inv["uses"] >= max_uses:
+        inv["used"] = True
+        inv["used_at"] = now_iso()
     data["invites"] = invites
     save_data(data)
-    return jsonify({"status": "ok"})
+    return jsonify({"status": "ok", "uses": inv["uses"], "max_uses": max_uses})
 
 
 # ---------------------------------------------------------------------------
-# Блокировки: API админки
+# Блокировки: API
 # ---------------------------------------------------------------------------
 
 @app.route('/api/blocked', methods=['GET'])
@@ -681,7 +736,7 @@ def api_blocked_remove():
 
 
 # ---------------------------------------------------------------------------
-# Валидация (A4 + шаг 0.5 + границы)
+# Валидация и заказы
 # ---------------------------------------------------------------------------
 
 def _is_half_step(x):
@@ -760,6 +815,31 @@ def check_order_conflicts(data, date, start_hour, end_hour, travel_hours=0, excl
     return None
 
 
+def _access_allowed_for_order(data, body, order):
+    """Проверка доступа при public_access=false."""
+    s = data.get("settings") or {}
+    if s.get("public_access", True):
+        return True, None
+    invite_token = (body.get("invite_token") or "").strip()
+    client_id = (body.get("client_id") or order.get("client_id") or "").strip()
+    phone = order.get("phone") or ""
+    if invite_token:
+        inv = next((x for x in data.get("invites", []) if x.get("token") == invite_token), None)
+        if inv:
+            used_ids = inv.get("used_client_ids") or []
+            if client_id and client_id in used_ids:
+                return True, None
+            if int(inv.get("uses") or 0) < int(inv.get("max_uses") or 1):
+                return True, None
+    d = _digits(phone)
+    for o in data.get("orders", []):
+        if client_id and o.get("client_id") == client_id:
+            return True, None
+        if d and _digits(o.get("phone")) == d:
+            return True, None
+    return False, "Доступ только по приглашению"
+
+
 @app.route('/api/order', methods=['POST'])
 def api_create_order():
     body = request.get_json() or {}
@@ -769,19 +849,21 @@ def api_create_order():
     if not city: return jsonify({"error": "Неизвестное село"}), 400
     order = body.get("order") or {}
     order.setdefault("travel_hours", city.get("travel_hours", 0.5))
-    # блокировка по телефону
     b = _is_blocked(data, order.get("phone"))
     if b:
         return jsonify({"error": "Вы заблокированы. Причина: " + (b.get("reason") or "нарушение правил")}), 403
-    # приглашение (одноразовое): если передан токен — проверяем
+    allowed, err_access = _access_allowed_for_order(data, body, order)
+    if not allowed:
+        return jsonify({"error": err_access}), 403
     invite_token = (body.get("invite_token") or "").strip()
     if invite_token:
         inv = next((x for x in data.get("invites", []) if x.get("token") == invite_token), None)
         if not inv:
             return jsonify({"error": "Приглашение не найдено"}), 400
         cid = (body.get("client_id") or "").strip()
-        if inv.get("used") and inv.get("used_client_id") and inv.get("used_client_id") != cid:
-            return jsonify({"error": "Приглашение уже использовано другим устройством"}), 409
+        used_ids = inv.get("used_client_ids") or []
+        if cid and cid not in used_ids and int(inv.get("uses") or 0) >= int(inv.get("max_uses") or 1):
+            return jsonify({"error": "Приглашение уже использовано"}), 409
     err = _validate_order_payload(data, city, order)
     if err: return jsonify({"error": err}), 400
     date = order.get("date")
@@ -1357,8 +1439,10 @@ let REVIEW_STAR = 0;
 let REVIEW_PHOTOS = [];
 let DEFERRED_INSTALL_PROMPT = null;
 let INVITE_TOKEN = '';
+let INVITE_ACTIVATED = false;
 let ADMIN_INVITES = null;
 let ADMIN_BLOCKED = null;
+let ACCESS_ALLOWED = true;
 const INSTALL_DISMISS_KEY = 'installBannerDismissed';
 
 function getClientId() { let cid = localStorage.getItem('clientId'); if (!cid) { cid = 'c_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8); localStorage.setItem('clientId', cid); } return cid; }
@@ -1387,25 +1471,25 @@ function askNotifyPermission() { if ('Notification' in window && Notification.pe
 function sysNotify(title, body) { if ('Notification' in window && Notification.permission === 'granted') { try { new Notification(title, {body: body}); } catch (e) {} } }
 
 // ===== Приглашения =====
-(function initInvite() {
+function initInvite() {
   try {
     const url = new URL(location.href);
     const t = url.searchParams.get('invite');
     if (t) {
       INVITE_TOKEN = t;
       localStorage.setItem('inviteToken', t);
-      fetch('/api/invite/activate', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({token: t, client_id: CLIENT_ID}) })
+      return fetch('/api/invite/activate', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({token: t, client_id: CLIENT_ID}) })
         .then(r => r.json()).then(j => {
           if (j && j.error) { showBanner('⚠ ' + j.error, '#EF4444'); try { localStorage.removeItem('inviteToken'); } catch (e) {} INVITE_TOKEN = ''; }
-          else { showBanner('✅ Приглашение активировано', '#10B981'); }
+          else { INVITE_ACTIVATED = true; showBanner('✅ Приглашение активировано', '#10B981'); }
+          try { url.searchParams.delete('invite'); history.replaceState(null, '', url.toString()); } catch (e) {}
         }).catch(() => {});
-      try { url.searchParams.delete('invite'); history.replaceState(null, '', url.toString()); } catch (e) {}
-    } else {
-      const saved = localStorage.getItem('inviteToken');
-      if (saved) INVITE_TOKEN = saved;
     }
-  } catch (e) {}
-})();
+    const saved = localStorage.getItem('inviteToken');
+    if (saved) INVITE_TOKEN = saved;
+    return Promise.resolve();
+  } catch (e) { return Promise.resolve(); }
+}
 
 // ===== PWA install banner =====
 function isStandaloneMode() { return window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true; }
@@ -1777,8 +1861,20 @@ function renderReviewsBlock() {
   return html;
 }
 
+function renderAccessDenied() {
+  const html = '<div class="card" style="text-align:center;margin-top:40px;">' +
+    '<h3 style="font-size:18px;">🔒 Доступ только по приглашению</h3>' +
+    '<div style="font-size:14px;color:var(--text-muted);margin:10px 0;">' +
+    'Чтобы оформить заказ, откройте персональную ссылку-приглашение, которую вам прислали.' +
+    '</div>' +
+    '<button class="btn btn-outline" onclick="location.reload()">Обновить</button>' +
+    '</div>';
+  document.getElementById('clientView').innerHTML = html;
+}
+
 function renderClient() {
   if (!DATA) return;
+  if (!ACCESS_ALLOWED) { renderAccessDenied(); return; }
   if (SUCCESS_ORDER) { renderSuccessScreen(); return; }
   loadClientProfile();
   if (!CLIENT.city) CLIENT.city = DATA.cities[0]?.name || '';
@@ -2335,8 +2431,8 @@ async function addBlockFromTab() {
 }
 function renderAdminInvites() {
   let html = '<div class="card"><h4>Приглашения</h4>';
-  html += '<div style="font-size:13px;color:var(--text-muted);margin-bottom:10px;">Одноразовая ссылка для клиента. После первого входа она сгорает — передать её другому уже не получится. Общая ссылка / остаётся открытой.</div>';
-  html += '<div class="row" style="margin-bottom:10px;"><input type="text" id="inviteNote" placeholder="Комментарий (имя клиента)" maxlength="100"><button class="btn" onclick="createInvite()">+ Создать</button></div>';
+  html += '<div style="font-size:13px;color:var(--text-muted);margin-bottom:10px;">Создайте ссылку-приглашение. Укажите, сколько раз её можно использовать (по разным устройствам).</div>';
+  html += '<div class="row" style="margin-bottom:10px;flex-wrap:wrap;"><input type="text" id="inviteNote" placeholder="Комментарий (имя клиента)" maxlength="100" style="min-width:140px;"><input type="number" id="inviteMaxUses" placeholder="Раз" value="1" min="1" step="1" style="max-width:80px;flex:0 0 80px;"><button class="btn" onclick="createInvite()">+ Создать</button></div>';
   html += '</div>';
   if (!ADMIN_INVITES) {
     fetch('/api/invites').then(r => r.json()).then(j => { ADMIN_INVITES = j.invites || []; renderAdmin(); }).catch(() => {});
@@ -2347,27 +2443,35 @@ function renderAdminInvites() {
   html += '<div class="card">';
   list.forEach(inv => {
     const link = location.origin + '/?invite=' + encodeURIComponent(inv.token);
-    const used = !!inv.used;
+    const maxUses = intOr(inv.max_uses, 1);
+    const uses = intOr(inv.uses, inv.used ? 1 : 0);
+    const exhausted = uses >= maxUses;
     html += '<div class="order-card">';
-    html += '<div class="order-head"><div class="order-num">' + (used ? 'Использовано' : 'Активно') + '</div>';
+    html += '<div class="order-head"><div class="order-num">' + (exhausted ? 'Исчерпано' : 'Активно') + '</div>';
     html += '<div class="order-date">' + (inv.created || '') + '</div></div>';
     if (inv.note) html += '<div class="order-line">Комментарий: <b>' + escapeHtml(inv.note) + '</b></div>';
+    html += '<div class="order-line">Использовано: <b>' + uses + ' из ' + maxUses + '</b></div>';
     html += '<div class="order-line" style="word-break:break-all;">Ссылка: <code style="font-size:12px;">' + escapeHtml(link) + '</code></div>';
-    if (used) html += '<div class="order-line" style="color:var(--text-muted);">Использовано: ' + escapeHtml(inv.used_at || '') + ' (' + escapeHtml(inv.used_client_id || '') + ')</div>';
+    if (inv.used_at) html += '<div class="order-line" style="color:var(--text-muted);">Последнее использование: ' + escapeHtml(inv.used_at || '') + '</div>';
     html += '<div class="order-actions">';
-    if (!used) {
+    if (!exhausted) {
       html += '<button class="btn btn-sm" onclick="copyInviteLink(\'' + escapeHtml(inv.token) + '\')">📋 Копировать</button>';
       html += '<button class="btn btn-red btn-sm" onclick="revokeInvite(\'' + escapeHtml(inv.token) + '\')">Отозвать</button>';
+    } else {
+      html += '<button class="btn btn-sm btn-outline" onclick="copyInviteLink(\'' + escapeHtml(inv.token) + '\')">📋 Копировать</button>';
     }
     html += '</div></div>';
   });
   html += '</div>';
   return html;
 }
+function intOr(v, def) { const n = parseInt(v, 10); return isNaN(n) ? def : n; }
 async function createInvite() {
   const el = document.getElementById('inviteNote');
+  const mx = document.getElementById('inviteMaxUses');
   const note = el ? el.value.trim() : '';
-  const res = await fetch('/api/invites', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({note}) });
+  const max_uses = mx ? Math.max(1, parseInt(mx.value, 10) || 1) : 1;
+  const res = await fetch('/api/invites', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({note, max_uses}) });
   const j = await res.json();
   if (j.error) { alert(j.error); return; }
   ADMIN_INVITES = null;
@@ -2606,6 +2710,10 @@ async function deleteVariant(si, vi) { if (DATA.services[si].variants.length <= 
 function renderAdminSettings() {
   const s = DATA.settings || {};
   let html = '';
+  html += '<div class="card"><h4>Доступ</h4>';
+  html += '<label class="toggle-label"><input type="checkbox"' + (s.public_access !== false ? ' checked' : '') + ' onchange="DATA.settings.public_access=this.checked;saveData();renderAdmin()"><span>Общая ссылка открыта (без приглашения)</span></label>';
+  html += '<div style="font-size:12px;color:var(--text-muted);margin-top:-4px;">Если выключено — клиенты без персонального приглашения увидят «Доступ только по приглашению». Старые клиенты (с заявками) пускаются по телефону.</div>';
+  html += '</div>';
   html += '<div class="card"><h4>Резервная копия настроек</h4>';
   html += '<div style="font-size:12px;color:var(--text-muted);margin-bottom:10px;">Выгрузите настройки в JSON. Загрузить можно обратно тем же файлом.</div>';
   html += '<div style="display:flex;gap:8px;flex-wrap:wrap;">';
@@ -2795,6 +2903,16 @@ async function importBackup(file) {
   } catch (e) { alert('Ошибка чтения файла: ' + e.message); }
 }
 
+async function checkAccessAndRender() {
+  if (IS_ADMIN) { renderClient(); return; }
+  try {
+    const res = await fetch('/api/check-access?client_id=' + encodeURIComponent(CLIENT_ID) + '&phone=' + encodeURIComponent(CLIENT.phone || '') + '&invite=' + encodeURIComponent(INVITE_TOKEN || ''));
+    const j = await res.json();
+    ACCESS_ALLOWED = !!j.allowed;
+  } catch (e) { ACCESS_ALLOWED = true; }
+  renderClient();
+}
+
 async function init() {
   askNotifyPermission();
   try { await loadData(); } catch (e) { console.error(e); return; }
@@ -2814,6 +2932,7 @@ async function init() {
     document.getElementById('supportFab').classList.remove('hidden');
     loadClientProfile();
     loadDraft();
+    await initInvite();
     const savedId = localStorage.getItem('activeOrderId');
     if (savedId) {
       try {
@@ -2828,7 +2947,7 @@ async function init() {
         }
       } catch (e) {}
     }
-    renderClient();
+    await checkAccessAndRender();
   }
   if (isIOS() && !isStandaloneMode() && !installBannerDismissed()) {
     setTimeout(() => showInstallBanner('ios'), 2500);
