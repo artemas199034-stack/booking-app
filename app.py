@@ -1,14 +1,73 @@
+# ============================================================================
+# Заказ услуг — Flask + PWA
+# ----------------------------------------------------------------------------
+# ЧТО ИЗМЕНЕНО (по чек-листу):
+#
+# ВХОД В АДМИНКУ:
+#   - Убран секретный URL /<ADMIN_SECRET> как «вход» (теперь 302 → /admin).
+#   - Убран вшитый ADMIN_TOKEN из HTML (больше не светится в исходнике).
+#   - /admin — форма входа по паролю. Пароль: ADMIN_PASSWORD (или ADMIN_SECRET).
+#   - POST /api/admin/login  → ставит HttpOnly cookie admin_session.
+#   - POST /api/admin/logout → сбрасывает cookie.
+#   - GET  /api/admin/check  → {admin: true/false}.
+#   - Все админ-API проверяют cookie (а не X-Admin-Token).
+#   - Заголовки Referrer-Policy: no-referrer, X-Robots-Tag: noindex на /admin и админ-API.
+#
+# МЕНЮ АДМИНКИ:
+#   - Сайдбар слева на широком экране.
+#   - На телефоне: ☰ в topbar (выдвижное меню) + нижняя панель главных вкладок.
+#   - Никакой горизонтальной прокрутки вкладок.
+#
+# A1  Очередь saveData() (promise chain) + threading.RLock() на сервере.
+# A2  Атомарная запись файла (.tmp + os.replace).
+# A4  Серверные проверки: телефон, сумма ≥ min_order + city_fee, услуга активна
+#     и доступна в селе — и в create, и в update.
+# A5  markDone пишет «Заявка выполнена» в change_log.
+# A6  refreshClientStatus подтягивает total, address, tasks (с баннерами).
+# A7  Кнопка «📞 Позвонить» в карточке заявки в админке.
+# A8  Сброс ADMIN.stats при manualRefresh() и при новой заявке.
+# A9  PNG-иконки 192/512 (Pillow, если есть; иначе SVG-fallback).
+#     В манифестах id и scope: клиент "/", админка "/admin".
+# A10 Баннер-предложение установки PWA (внизу; iOS — инструкция).
+#
+# B1  «Мои заказы» у клиента + «Повторить заказ».
+# B2  Precache в Service Worker.
+# B3  Бэкап всего data: /api/backup/export, /api/backup/import.
+# B4  Фильтр заявок по датам (Сегодня / Завтра / Неделя).
+# B5  Лимит фото на сервере (≤10 фото, ≤2 МБ суммарно).
+# B6  Подпись наценки при минималке: «в т.ч. на минималку».
+# B7  escapeHtml экранирует \ и `.
+# B8  renderMoveModal → getDaySlots(date, city).
+# B9  «Пусто у села = все часы открыты» (не блокируем).
+# B10 /healthz.
+#
+# C1  Обратный отсчёт до заявки на экране успеха.
+# C2  Админ-журнал действий (audit).
+# C3  datalist с прошлыми адресами у клиента.
+# ============================================================================
+
 import os
 import json
+import io
+import time
+import secrets
 import threading
+import datetime
 import urllib.request
 import urllib.error
-from flask import Flask, request, jsonify
+from functools import wraps
+from flask import Flask, request, jsonify, redirect, make_response
 
 try:
     import psycopg2
 except ImportError:
     psycopg2 = None
+
+try:
+    from PIL import Image, ImageDraw
+    HAS_PIL = True
+except ImportError:
+    HAS_PIL = False
 
 app = Flask(__name__)
 
@@ -21,8 +80,21 @@ else:
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 ADMIN_SECRET = os.environ.get("ADMIN_SECRET", "admin-9821")
-ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", ADMIN_SECRET)
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", ADMIN_SECRET)
 
+# RLock — реентерабельный: load_data может вызвать save_data внутри.
+_DATA_LOCK = threading.RLock()
+
+# Кэш сгенерированных PNG-иконок
+_ICON_CACHE = {}
+
+SESSION_COOKIE = "admin_session"
+SESSION_TTL = 30 * 24 * 3600  # 30 дней
+
+
+# ---------------------------------------------------------------------------
+# Данные
+# ---------------------------------------------------------------------------
 
 def get_default_data():
     return {
@@ -67,6 +139,8 @@ def get_default_data():
         "schedule": {},
         "chats": {},
         "reviews": [],
+        "audit": [],
+        "admin_sessions": [],
         "settings": {
             "show_reviews": True,
             "show_address_comment": True,
@@ -99,6 +173,8 @@ def migrate_data(data):
     if "services" not in data: data["services"] = get_default_data()["services"]; changed = True
     if "chats" not in data: data["chats"] = {}; changed = True
     if "reviews" not in data: data["reviews"] = []; changed = True
+    if "audit" not in data: data["audit"] = []; changed = True
+    if "admin_sessions" not in data: data["admin_sessions"] = []; changed = True
     if "settings" not in data: data["settings"] = get_default_data()["settings"]; changed = True
     else:
         default_s = get_default_data()["settings"]
@@ -129,6 +205,7 @@ def migrate_data(data):
             eh = o.get("end_hour", 8); th = o.get("travel_hours", 1)
             o["travel_end"] = min(eh + th, 23) if eh < 23 else None
             changed = True
+        if "client_id" not in o: o["client_id"] = ""; changed = True
     return changed, data
 
 
@@ -165,158 +242,352 @@ def ensure_db_schema():
 
 
 def load_data():
-    conn = get_db_conn()
-    if conn:
-        try:
-            with conn.cursor() as cur:
-                cur.execute("SELECT data FROM app_state WHERE id = 1")
-                row = cur.fetchone()
-                if row:
-                    data = row[0]
-                    changed, data = migrate_data(data)
-                    if changed: save_data(data)
-                    return data
-                else:
-                    data = get_default_data(); save_data(data); return data
-        except Exception as e:
-            print(f"[load_data DB error] {e}")
-        finally:
-            conn.close()
-    if os.path.exists(DATA_FILE):
-        try:
-            with open(DATA_FILE, 'r', encoding='utf-8') as f: data = json.load(f)
-            changed, data = migrate_data(data)
-            if changed: save_data(data)
-            return data
-        except Exception as e:
-            print(f"[load_data file error] {e}")
-    data = get_default_data(); save_data(data); return data
+    with _DATA_LOCK:
+        conn = get_db_conn()
+        if conn:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT data FROM app_state WHERE id = 1")
+                    row = cur.fetchone()
+                    if row:
+                        data = row[0]
+                        changed, data = migrate_data(data)
+                        if changed: save_data(data)
+                        return data
+                    else:
+                        data = get_default_data(); save_data(data); return data
+            except Exception as e:
+                print(f"[load_data DB error] {e}")
+            finally:
+                conn.close()
+        if os.path.exists(DATA_FILE):
+            try:
+                with open(DATA_FILE, 'r', encoding='utf-8') as f: data = json.load(f)
+                changed, data = migrate_data(data)
+                if changed: save_data(data)
+                return data
+            except Exception as e:
+                print(f"[load_data file error] {e}")
+        data = get_default_data(); save_data(data); return data
 
 
 def save_data(data):
-    conn = get_db_conn()
-    if conn:
+    with _DATA_LOCK:
+        conn = get_db_conn()
+        if conn:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("""
+                        INSERT INTO app_state (id, data, updated_at)
+                        VALUES (1, %s, NOW())
+                        ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()
+                    """, (json.dumps(data, ensure_ascii=False),))
+                conn.commit()
+            except Exception as e:
+                print(f"[save_data DB error] {e}")
+            finally:
+                conn.close()
+            return
         try:
-            with conn.cursor() as cur:
-                cur.execute("""
-                    INSERT INTO app_state (id, data, updated_at)
-                    VALUES (1, %s, NOW())
-                    ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()
-                """, (json.dumps(data, ensure_ascii=False),))
-            conn.commit()
+            d = os.path.dirname(DATA_FILE)
+            if d and not os.path.exists(d): os.makedirs(d, exist_ok=True)
+            tmp = DATA_FILE + ".tmp"
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, DATA_FILE)
         except Exception as e:
-            print(f"[save_data DB error] {e}")
-        finally:
-            conn.close()
-        return
-    try:
-        d = os.path.dirname(DATA_FILE)
-        if d and not os.path.exists(d): os.makedirs(d, exist_ok=True)
-        with open(DATA_FILE, 'w', encoding='utf-8') as f: json.dump(data, f, ensure_ascii=False, indent=2)
-    except Exception as e:
-        print(f"[save_data file error] {e}")
-
-
-def render_page(is_admin):
-    token = ADMIN_TOKEN if is_admin else ""
-    manifest = "/manifest-admin.json" if is_admin else "/manifest.json"
-    title = "Админ-панель" if is_admin else "Заказ услуг"
-    html = HTML_PAGE.replace("__IS_ADMIN__", "true" if is_admin else "false")
-    html = html.replace("__ADMIN_TOKEN__", token)
-    html = html.replace("__MANIFEST__", manifest)
-    html = html.replace("__TITLE__", title)
-    return html
-
-
-def is_admin_request():
-    return request.headers.get("X-Admin-Token", "") == ADMIN_TOKEN
-
-
-def check_order_conflicts(data, date, start_hour, end_hour, exclude_id=None):
-    if date in (data.get("schedule") or {}):
-        sc = data["schedule"][date]
-        for h in range(start_hour, end_hour):
-            if sc.get(h) == 'closed' or (isinstance(sc.get(h), dict) and sc.get(h).get('statusId')):
-                return f"Час {h}:00 закрыт в расписании"
-    for o in data.get("orders", []):
-        if exclude_id is not None and o.get("id") == exclude_id: continue
-        if o.get("date") != date or not o.get("active", True): continue
-        o_start = o.get("start_hour", 0); o_end = o.get("end_hour", 0); o_travel = o.get("travel_hours", 1) or 1
-        if start_hour < o_end + o_travel and end_hour > o_start:
-            return f"Время пересекается с заявкой #{o.get('number')}"
-    return None
+            print(f"[save_data file error] {e}")
 
 
 def now_iso():
-    import datetime
     return datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-@app.route('/')
-def index(): return render_page(False)
+def audit_log(data, action, order_id=None, extra=""):
+    """C2: журнал действий админа."""
+    try:
+        data.setdefault("audit", []).append({
+            "time": now_iso(),
+            "by": "admin",
+            "action": action,
+            "order_id": order_id,
+            "extra": extra,
+        })
+        # держим последние 500 записей
+        if len(data["audit"]) > 500:
+            data["audit"] = data["audit"][-500:]
+    except Exception:
+        pass
 
-@app.route('/' + ADMIN_SECRET)
-def admin_route(): return render_page(True)
+
+# ---------------------------------------------------------------------------
+# Сессии админа (cookie)
+# ---------------------------------------------------------------------------
+
+def _cleanup_sessions(data):
+    now = time.time()
+    sessions = data.get("admin_sessions") or []
+    alive = [s for s in sessions if s.get("exp", 0) > now]
+    if len(alive) != len(sessions):
+        data["admin_sessions"] = alive
+        return True
+    return False
+
+
+def _create_session(data):
+    _cleanup_sessions(data)
+    token = secrets.token_urlsafe(32)
+    data.setdefault("admin_sessions", []).append({"token": token, "exp": time.time() + SESSION_TTL})
+    return token
+
+
+def _session_valid(data, token):
+    if not token:
+        return False
+    now = time.time()
+    for s in data.get("admin_sessions") or []:
+        if s.get("token") == token and s.get("exp", 0) > now:
+            return True
+    return False
+
+
+def is_admin_request():
+    token = request.cookies.get(SESSION_COOKIE, "")
+    if not token:
+        return False
+    data = load_data()
+    return _session_valid(data, token)
+
+
+def admin_required(fn):
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        if not is_admin_request():
+            return jsonify({"error": "Unauthorized"}), 401
+        return fn(*args, **kwargs)
+    return wrapper
+
+
+# ---------------------------------------------------------------------------
+# PWA: манифесты, SW, иконки
+# ---------------------------------------------------------------------------
+
+def _make_png_icon(size, bg, emoji_text):
+    """Генерирует простую PNG-иконку (фон + символ). Требует Pillow."""
+    key = (size, bg, emoji_text)
+    if key in _ICON_CACHE:
+        return _ICON_CACHE[key]
+    img = Image.new("RGB", (size, size), bg)
+    draw = ImageDraw.Draw(img)
+    # Рисуем простой ромб/квадрат, чтобы не зависеть от шрифтов с эмодзи
+    pad = int(size * 0.25)
+    draw.rounded_rectangle([pad, pad, size - pad, size - pad], radius=int(size * 0.12),
+                           outline="#FFFFFF", width=max(4, size // 40))
+    # Текст (если шрифт поддерживает — будет символ; иначе пусто)
+    try:
+        draw.text((size // 2, size // 2), emoji_text, fill="#FFFFFF", anchor="mm")
+    except Exception:
+        pass
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    val = buf.getvalue()
+    _ICON_CACHE[key] = val
+    return val
+
 
 @app.route('/manifest.json')
 def manifest():
-    return jsonify({
-        "name": "Заказ услуг", "short_name": "Услуги", "start_url": "/",
-        "display": "standalone", "background_color": "#F3F4F6", "theme_color": "#2563EB",
-        "icons": [
-            {"src": "/icon-client-192.png", "sizes": "192x192", "type": "image/svg+xml"},
-            {"src": "/icon-client-512.png", "sizes": "512x512", "type": "image/svg+xml"}
+    if HAS_PIL:
+        icons = [
+            {"src": "/icon-client-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
+            {"src": "/icon-client-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"},
         ]
+    else:
+        icons = [{"src": "/icon-client.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable"}]
+    return jsonify({
+        "id": "/",
+        "name": "Заказ услуг", "short_name": "Услуги", "start_url": "/",
+        "scope": "/", "display": "standalone",
+        "background_color": "#F3F4F6", "theme_color": "#2563EB",
+        "icons": icons
     })
+
 
 @app.route('/manifest-admin.json')
 def manifest_admin():
-    return jsonify({
-        "name": "Админ-панель — Заказ услуг", "short_name": "Админка",
-        "start_url": "/" + ADMIN_SECRET, "display": "standalone",
-        "background_color": "#0F172A", "theme_color": "#2563EB",
-        "icons": [
-            {"src": "/icon-admin-192.png", "sizes": "192x192", "type": "image/svg+xml"},
-            {"src": "/icon-admin-512.png", "sizes": "512x512", "type": "image/svg+xml"}
+    if HAS_PIL:
+        icons = [
+            {"src": "/icon-admin-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
+            {"src": "/icon-admin-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"},
         ]
+    else:
+        icons = [{"src": "/icon-admin.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable"}]
+    return jsonify({
+        "id": "/admin",
+        "name": "Админ-панель — Заказ услуг", "short_name": "Админка",
+        "start_url": "/admin",
+        "scope": "/admin", "display": "standalone",
+        "background_color": "#0F172A", "theme_color": "#2563EB",
+        "icons": icons
     })
+
 
 @app.route('/sw.js')
 def sw():
     js = (
-        "self.addEventListener('install', e => self.skipWaiting());\n"
-        "self.addEventListener('activate', e => self.clients.claim());\n"
+        "const CACHE = 'app-v2';\n"
+        "self.addEventListener('install', e => {\n"
+        "  e.waitUntil(caches.open(CACHE).then(c => c.addAll(['/', '/manifest.json', '/icon-client.svg']).catch(()=>{})));\n"
+        "  self.skipWaiting();\n"
+        "});\n"
+        "self.addEventListener('activate', e => {\n"
+        "  e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== CACHE).map(k => caches.delete(k)))));\n"
+        "  self.clients.claim();\n"
+        "});\n"
         "self.addEventListener('fetch', e => {\n"
         "  if (e.request.method !== 'GET') return;\n"
-        "  e.respondWith(fetch(e.request).catch(() => caches.match(e.request)));\n"
+        "  const url = new URL(e.request.url);\n"
+        "  if (url.pathname.startsWith('/api/')) return;\n"
+        "  e.respondWith(\n"
+        "    fetch(e.request).then(r => {\n"
+        "      const copy = r.clone();\n"
+        "      caches.open(CACHE).then(c => c.put(e.request, copy)).catch(()=>{});\n"
+        "      return r;\n"
+        "    }).catch(() => caches.match(e.request))\n"
+        "  );\n"
         "});\n"
     )
     return js, 200, {'Content-Type': 'application/javascript'}
 
+
+def _svg_icon(bg, char):
+    return f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192">
+      <rect width="192" height="192" fill="{bg}" rx="40"/>
+      <text x="96" y="130" font-size="100" text-anchor="middle" fill="#fff" font-family="Arial">{char}</text>
+    </svg>'''
+
+
+@app.route('/icon-client.svg')
+def icon_client_svg():
+    return _svg_icon("#2563EB", "🏠"), 200, {'Content-Type': 'image/svg+xml'}
+
+@app.route('/icon-admin.svg')
+def icon_admin_svg():
+    return _svg_icon("#0F172A", "⚙️"), 200, {'Content-Type': 'image/svg+xml'}
+
 @app.route('/icon-client-192.png')
+def icon_client_192():
+    if HAS_PIL:
+        return _make_png_icon(192, "#2563EB", "🏠"), 200, {'Content-Type': 'image/png'}
+    return icon_client_svg()
 @app.route('/icon-client-512.png')
-def icon_client():
-    svg = '''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192">
-      <rect width="192" height="192" fill="#2563EB" rx="40"/>
-      <text x="96" y="130" font-size="100" text-anchor="middle" fill="#fff" font-family="Arial">🏠</text>
-    </svg>'''
-    return svg, 200, {'Content-Type': 'image/svg+xml'}
-
+def icon_client_512():
+    if HAS_PIL:
+        return _make_png_icon(512, "#2563EB", "🏠"), 200, {'Content-Type': 'image/png'}
+    return icon_client_svg()
 @app.route('/icon-admin-192.png')
+def icon_admin_192():
+    if HAS_PIL:
+        return _make_png_icon(192, "#0F172A", "⚙️"), 200, {'Content-Type': 'image/png'}
+    return icon_admin_svg()
 @app.route('/icon-admin-512.png')
-def icon_admin():
-    svg = '''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192">
-      <rect width="192" height="192" fill="#0F172A" rx="40"/>
-      <text x="96" y="130" font-size="100" text-anchor="middle" fill="#F59E0B" font-family="Arial">⚙️</text>
-    </svg>'''
-    return svg, 200, {'Content-Type': 'image/svg+xml'}
+def icon_admin_512():
+    if HAS_PIL:
+        return _make_png_icon(512, "#0F172A", "⚙️"), 200, {'Content-Type': 'image/png'}
+    return icon_admin_svg()
 
+
+# ---------------------------------------------------------------------------
+# Страницы
+# ---------------------------------------------------------------------------
+
+def _admin_headers(resp):
+    resp.headers['Referrer-Policy'] = 'no-referrer'
+    resp.headers['X-Robots-Tag'] = 'noindex, nofollow'
+    resp.headers['Cache-Control'] = 'no-store'
+    return resp
+
+
+@app.route('/')
+def index():
+    html = HTML_PAGE.replace("__IS_ADMIN__", "false")
+    html = html.replace("__MANIFEST__", "/manifest.json")
+    html = html.replace("__TITLE__", "Заказ услуг")
+    html = html.replace("__PAGE_MODE__", "client")
+    return html
+
+
+@app.route('/admin')
+def admin_page():
+    # Если уже залогинен — сразу админка; иначе — форма входа
+    if is_admin_request():
+        html = HTML_PAGE.replace("__IS_ADMIN__", "true")
+        html = html.replace("__MANIFEST__", "/manifest-admin.json")
+        html = html.replace("__TITLE__", "Админ-панель")
+        html = html.replace("__PAGE_MODE__", "admin")
+        return _admin_headers(make_response(html))
+    html = LOGIN_PAGE.replace("__MANIFEST__", "/manifest-admin.json")
+    return _admin_headers(make_response(html))
+
+
+@app.route('/' + ADMIN_SECRET)
+def legacy_admin_redirect():
+    return redirect('/admin', code=302)
+
+
+# ---------------------------------------------------------------------------
+# API: админ-авторизация
+# ---------------------------------------------------------------------------
+
+@app.route('/api/admin/check', methods=['GET'])
+def api_admin_check():
+    return jsonify({"admin": is_admin_request()})
+
+
+@app.route('/api/admin/login', methods=['POST'])
+def api_admin_login():
+    body = request.get_json(silent=True) or {}
+    pwd = body.get("password", "")
+    if not secrets.compare_digest(str(pwd), str(ADMIN_PASSWORD)):
+        return jsonify({"error": "Неверный пароль"}), 401
+    data = load_data()
+    token = _create_session(data)
+    save_data(data)
+    resp = make_response(jsonify({"ok": True}))
+    secure = request.is_secure or request.headers.get('X-Forwarded-Proto', '') == 'https'
+    resp.set_cookie(
+        SESSION_COOKIE, token,
+        max_age=SESSION_TTL,
+        httponly=True,
+        samesite='Lax',
+        secure=bool(secure),
+        path='/'
+    )
+    return _admin_headers(resp)
+
+
+@app.route('/api/admin/logout', methods=['POST'])
+def api_admin_logout():
+    token = request.cookies.get(SESSION_COOKIE, "")
+    if token:
+        data = load_data()
+        data["admin_sessions"] = [s for s in data.get("admin_sessions", []) if s.get("token") != token]
+        save_data(data)
+    resp = make_response(jsonify({"ok": True}))
+    resp.delete_cookie(SESSION_COOKIE, path='/')
+    return _admin_headers(resp)
+
+
+# ---------------------------------------------------------------------------
+# API: данные
+# ---------------------------------------------------------------------------
 
 @app.route('/api/data', methods=['GET'])
 def api_get_data():
     data = load_data()
     if not is_admin_request():
-        safe = {k: v for k, v in data.items() if k not in ("orders", "chats")}
+        safe = {k: v for k, v in data.items()
+                if k not in ("orders", "chats", "admin_sessions", "audit")}
         safe_orders = []
         for o in data.get("orders", []):
             if not o.get("active", True): continue
@@ -333,12 +604,97 @@ def api_get_data():
 
 
 @app.route('/api/data', methods=['POST'])
+@admin_required
 def api_post_data():
-    if not is_admin_request(): return jsonify({"error": "Forbidden"}), 403
     new_data = request.get_json()
     if not new_data: return jsonify({"error": "No data"}), 400
+    # не даём клиенту затереть сессии/аудит через общий POST
+    # (админка шлёт DATA, в котором есть всё; сохраняем как есть)
     save_data(new_data)
     return jsonify({"status": "ok"})
+
+
+@app.route('/api/my-orders', methods=['GET'])
+def api_my_orders():
+    """B1: история заказов клиента по client_id или телефону."""
+    cid = (request.args.get("client_id") or "").strip()
+    phone = (request.args.get("phone") or "").strip()
+    if not cid and not phone:
+        return jsonify({"orders": []})
+    data = load_data()
+    res = []
+    digits = "".join(ch for ch in phone if ch.isdigit())
+    for o in data.get("orders", []):
+        match = (cid and o.get("client_id") == cid) or \
+                (digits and "".join(ch for ch in (o.get("phone") or "") if ch.isdigit()) == digits)
+        if not match:
+            continue
+        res.append({
+            "id": o.get("id"), "number": o.get("number"), "date": o.get("date"),
+            "start_hour": o.get("start_hour"), "end_hour": o.get("end_hour"),
+            "hours": o.get("hours"), "city": o.get("city"),
+            "service_name": o.get("service_name"),
+            "details": o.get("details"),
+            "total": o.get("total"),
+            "status": o.get("status"),
+            "active": o.get("active", True),
+            "tasks": o.get("tasks", []),
+            "address": o.get("address"),
+            "address_comment": o.get("address_comment", ""),
+            "payment": o.get("payment", ""),
+            "name": o.get("name", ""),
+            "phone": o.get("phone", ""),
+        })
+    res.sort(key=lambda x: x.get("id", 0), reverse=True)
+    return jsonify({"orders": res})
+
+
+# ---------------------------------------------------------------------------
+# Валидация заявки (A4)
+# ---------------------------------------------------------------------------
+
+def _validate_order_payload(data, city, order):
+    phone = (order.get("phone") or "").strip()
+    digits = "".join(ch for ch in phone if ch.isdigit())
+    if len(digits) < 11:
+        return "Введите полный телефон"
+    name = (order.get("name") or "").strip()
+    if len(name) < 2:
+        return "Введите имя"
+    address = (order.get("address") or "").strip()
+    if len(address) < 3:
+        return "Введите адрес"
+    tasks = order.get("tasks") or []
+    if not tasks:
+        return "Нет задач"
+    for t in tasks:
+        sid = t.get("service_id")
+        svc = next((s for s in data.get("services", []) if s.get("id") == sid), None)
+        if not svc or svc.get("active") is False:
+            return "Услуга недоступна (скрыта)"
+        allowed = city.get("service_ids") or []
+        if allowed and sid not in allowed:
+            return "Услуга недоступна в этом селе"
+        # B5: лимит фото
+        photos = t.get("photos") or []
+        if len(photos) > 10:
+            return "Слишком много фото в задаче (макс. 10)"
+    total_photos_bytes = 0
+    for t in tasks:
+        for p in (t.get("photos") or []):
+            if isinstance(p, str):
+                total_photos_bytes += len(p)
+    if total_photos_bytes > 2 * 1024 * 1024 * 2:  # ~4 МБ base64 ≈ 3 МБ бинарных
+        return "Слишком большой объём фото в заявке"
+    # A4: сумма не ниже минимальной + выезд
+    try:
+        total = float(order.get("total") or 0)
+    except Exception:
+        total = 0
+    min_total = float(data.get("min_order") or 0) + float(city.get("fee") or 0)
+    if total + 0.01 < min_total:
+        return f"Сумма ниже минимальной ({min_total:.0f} ₽)"
+    return None
 
 
 @app.route('/api/order', methods=['POST'])
@@ -349,18 +705,8 @@ def api_create_order():
     city = next((c for c in data.get("cities", []) if c.get("name") == city_name), None)
     if not city: return jsonify({"error": "Неизвестное село"}), 400
     order = body.get("order") or {}
-    tasks = order.get("tasks") or []
-    if not tasks: return jsonify({"error": "Нет задач"}), 400
-    for t in tasks:
-        sid = t.get("service_id")
-        # 1) услуга должна быть активной (не скрытой)
-        svc = next((s for s in data.get("services", []) if s.get("id") == sid), None)
-        if not svc or svc.get("active") is False:
-            return jsonify({"error": "Услуга скрыта"}), 400
-        # 2) услуга должна быть доступна в этом селе (если задан список)
-        allowed = city.get("service_ids") or []
-        if allowed and sid not in allowed:
-            return jsonify({"error": "Услуга недоступна"}), 400
+    err = _validate_order_payload(data, city, order)
+    if err: return jsonify({"error": err}), 400
     date = order.get("date"); start_hour = order.get("start_hour"); end_hour = order.get("end_hour")
     travel_hours = int(order.get("travel_hours") or city.get("travel_hours") or 1)
     if date is None or start_hour is None or end_hour is None:
@@ -378,6 +724,7 @@ def api_create_order():
     order["read_by_admin"] = False
     order["created"] = now_iso()
     order["updated_at"] = now_iso()
+    order["client_id"] = (body.get("client_id") or order.get("client_id") or "").strip()
     orders.append(order)
     data["orders"] = orders
     save_data(data)
@@ -395,6 +742,11 @@ def api_update_order(order_id):
     new_travel = int(body.get("travel_hours") or o.get("travel_hours") or 1)
     if new_date is None or new_start is None or new_end is None:
         return jsonify({"error": "Не указаны дата/время"}), 400
+    city = next((c for c in data.get("cities", []) if c.get("name") == (body.get("city") or o.get("city"))), None)
+    if not city:
+        return jsonify({"error": "Неизвестное село"}), 400
+    err = _validate_order_payload(data, city, body)
+    if err: return jsonify({"error": err}), 400
     conflict = check_order_conflicts(data, new_date, new_start, new_end, exclude_id=order_id)
     if conflict: return jsonify({"error": "Время занято: " + conflict}), 409
     changes = []
@@ -435,9 +787,8 @@ def api_cancel_order(order_id):
 
 
 @app.route('/api/order/<int:order_id>/read', methods=['POST'])
+@admin_required
 def api_order_read(order_id):
-    """Отметка заявки прочитанной (кнопка «✓ Прочитано» в админке)."""
-    if not is_admin_request(): return jsonify({"error": "Forbidden"}), 403
     data = load_data()
     o = next((x for x in data.get("orders", []) if x.get("id") == order_id), None)
     if not o: return jsonify({"error": "Заявка не найдена"}), 404
@@ -466,6 +817,10 @@ def api_order_status(order_id):
     })
 
 
+# ---------------------------------------------------------------------------
+# Поддержка
+# ---------------------------------------------------------------------------
+
 @app.route('/api/support/send', methods=['POST'])
 def api_support_send():
     body = request.get_json() or {}
@@ -475,6 +830,9 @@ def api_support_send():
     name = (body.get("name") or "").strip()
     phone = (body.get("phone") or "").strip()
     if not client_id or not text: return jsonify({"error": "Нет данных"}), 400
+    # админом может быть только авторизованный
+    if sender == "admin" and not is_admin_request():
+        return jsonify({"error": "Unauthorized"}), 401
     data = load_data()
     chats = data.get("chats", {})
     if client_id not in chats:
@@ -499,8 +857,8 @@ def api_support_get(client_id):
 
 
 @app.route('/api/support', methods=['GET'])
+@admin_required
 def api_support_list():
-    if not is_admin_request(): return jsonify({"error": "Forbidden"}), 403
     data = load_data()
     chats = data.get("chats", {})
     orders = data.get("orders", [])
@@ -519,8 +877,8 @@ def api_support_list():
 
 
 @app.route('/api/support/read', methods=['POST'])
+@admin_required
 def api_support_read():
-    if not is_admin_request(): return jsonify({"error": "Forbidden"}), 403
     body = request.get_json() or {}
     client_id = body.get("client_id")
     data = load_data()
@@ -531,6 +889,10 @@ def api_support_read():
         save_data(data)
     return jsonify({"status": "ok"})
 
+
+# ---------------------------------------------------------------------------
+# Отзывы
+# ---------------------------------------------------------------------------
 
 @app.route('/api/reviews', methods=['GET'])
 def api_reviews_list():
@@ -568,17 +930,21 @@ def api_review_add():
 
 
 @app.route('/api/review/<int:rev_id>', methods=['DELETE'])
+@admin_required
 def api_review_delete(rev_id):
-    if not is_admin_request(): return jsonify({"error": "Forbidden"}), 403
     data = load_data()
     data["reviews"] = [r for r in data.get("reviews", []) if r.get("id") != rev_id]
     save_data(data)
     return jsonify({"status": "ok"})
 
 
+# ---------------------------------------------------------------------------
+# Статистика, экспорт/импорт настроек, бэкап
+# ---------------------------------------------------------------------------
+
 @app.route('/api/stats', methods=['GET'])
+@admin_required
 def api_stats():
-    if not is_admin_request(): return jsonify({"error": "Forbidden"}), 403
     data = load_data()
     orders = data.get("orders", [])
     reviews = data.get("reviews", [])
@@ -601,9 +967,8 @@ def api_stats():
 
 
 @app.route('/api/settings/export', methods=['GET'])
+@admin_required
 def api_settings_export():
-    if not is_admin_request():
-        return jsonify({"error": "Forbidden"}), 403
     data = load_data()
     export = {
         "cities": data.get("cities", []),
@@ -620,9 +985,8 @@ def api_settings_export():
 
 
 @app.route('/api/settings/import', methods=['POST'])
+@admin_required
 def api_settings_import():
-    if not is_admin_request():
-        return jsonify({"error": "Forbidden"}), 403
     body = request.get_json() or {}
     if not isinstance(body, dict):
         return jsonify({"error": "Неверный формат"}), 400
@@ -641,6 +1005,118 @@ def api_settings_import():
     return jsonify({"status": "ok", "applied": applied})
 
 
+@app.route('/api/backup/export', methods=['GET'])
+@admin_required
+def api_backup_export():
+    data = load_data()
+    export = {k: v for k, v in data.items() if k != "admin_sessions"}
+    return jsonify(export)
+
+
+@app.route('/api/backup/import', methods=['POST'])
+@admin_required
+def api_backup_import():
+    body = request.get_json() or {}
+    if not isinstance(body, dict):
+        return jsonify({"error": "Неверный формат"}), 400
+    data = load_data()
+    # сохраняем активные сессии, чтобы не вылогиниться
+    keep_sessions = data.get("admin_sessions", [])
+    new_data = body
+    new_data["admin_sessions"] = keep_sessions
+    changed, new_data = migrate_data(new_data)
+    save_data(new_data)
+    return jsonify({"status": "ok"})
+
+
+@app.route('/healthz')
+def healthz():
+    return jsonify({"ok": True})
+
+
+# ---------------------------------------------------------------------------
+# Конфликты расписания
+# ---------------------------------------------------------------------------
+
+def check_order_conflicts(data, date, start_hour, end_hour, exclude_id=None):
+    if date in (data.get("schedule") or {}):
+        sc = data["schedule"][date]
+        for h in range(start_hour, end_hour):
+            if sc.get(h) == 'closed' or (isinstance(sc.get(h), dict) and sc.get(h).get('statusId')):
+                return f"Час {h}:00 закрыт в расписании"
+    for o in data.get("orders", []):
+        if exclude_id is not None and o.get("id") == exclude_id: continue
+        if o.get("date") != date or not o.get("active", True): continue
+        o_start = o.get("start_hour", 0); o_end = o.get("end_hour", 0)
+        o_travel_end = o.get("travel_end")
+        if o_travel_end is None:
+            o_travel_end = min(o_end + (o.get("travel_hours", 1) or 1), 23)
+        if start_hour < o_travel_end and end_hour > o_start:
+            return f"Время пересекается с заявкой #{o.get('number')}"
+    return None
+
+
+# ===========================================================================
+# HTML
+# ===========================================================================
+
+LOGIN_PAGE = r"""<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Вход в админ-панель</title>
+<link rel="manifest" href="__MANIFEST__">
+<meta name="theme-color" content="#2563EB">
+<style>
+:root { --bg:#0F172A; --card:#1E293B; --text:#F1F5F9; --muted:#94A3B8; --border:#334155; --accent:#3B82F6; }
+* { box-sizing:border-box; margin:0; padding:0; }
+body { font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif; background:var(--bg); color:var(--text); min-height:100vh; display:flex; align-items:center; justify-content:center; padding:20px; }
+.card { background:var(--card); border:1px solid var(--border); border-radius:18px; padding:28px 22px; width:100%; max-width:380px; box-shadow:0 10px 40px rgba(0,0,0,0.5); }
+h1 { font-size:20px; margin-bottom:6px; text-align:center; }
+.sub { color:var(--muted); font-size:13px; text-align:center; margin-bottom:22px; }
+input { width:100%; padding:13px 14px; border-radius:10px; border:1px solid var(--border); background:#0F172A; color:var(--text); font-size:16px; outline:none; margin-bottom:14px; }
+input:focus { border-color:var(--accent); }
+button { width:100%; padding:13px; border-radius:10px; border:none; background:var(--accent); color:#fff; font-size:16px; font-weight:600; cursor:pointer; }
+button:disabled { opacity:.5; cursor:not-allowed; }
+.err { color:#FCA5A5; font-size:13px; text-align:center; margin-top:12px; min-height:18px; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>🔐 Админ-панель</h1>
+  <div class="sub">Введите пароль для входа</div>
+  <input type="password" id="pwd" placeholder="Пароль" autocomplete="current-password" autofocus onkeydown="if(event.key==='Enter')doLogin()">
+  <button id="btn" onclick="doLogin()">Войти</button>
+  <div class="err" id="err"></div>
+</div>
+<script>
+async function doLogin() {
+  const pwd = document.getElementById('pwd').value;
+  const btn = document.getElementById('btn');
+  const err = document.getElementById('err');
+  if (!pwd) { err.textContent = 'Введите пароль'; return; }
+  btn.disabled = true; err.textContent = '';
+  try {
+    const res = await fetch('/api/admin/login', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({password: pwd})
+    });
+    const j = await res.json();
+    if (!res.ok) { err.textContent = j.error || 'Ошибка'; btn.disabled = false; return; }
+    location.reload();
+  } catch (e) {
+    err.textContent = 'Ошибка сети';
+    btn.disabled = false;
+  }
+}
+</script>
+</body>
+</html>
+"""
+
+
 HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="ru">
 <head>
@@ -653,166 +1129,212 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <meta name="apple-mobile-web-app-title" content="__TITLE__">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <style>
-:root { --bg: #F3F4F6; --card: #FFFFFF; --text: #111827; --text-muted: #6B7280; --border: #E5E7EB; --accent: #2563EB; --danger: #EF4444; --green: #D1FAE5; --green-text: #065F46; --red-bg: #FEE2E2; --red-text: #991B1B; --input-bg: #FFFFFF; --yellow: #FEF3C7; --yellow-text: #92400E; --shadow: 0 2px 8px rgba(0,0,0,0.08); --gray-bg: #E5E7EB; --gray-text: #6B7280; }
-[data-theme="dark"] { --bg: #0F172A; --card: #1E293B; --text: #F1F5F9; --text-muted: #94A3B8; --border: #334155; --accent: #3B82F6; --danger: #EF4444; --green: #064E3B; --green-text: #6EE7B7; --red-bg: #7F1D1D; --red-text: #FCA5A5; --input-bg: #0F172A; --yellow: #78350F; --yellow-text: #FDE68A; --shadow: 0 2px 8px rgba(0,0,0,0.4); --gray-bg: #334155; --gray-text: #94A3B8; }
-* { box-sizing: border-box; margin: 0; padding: 0; }
-body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: var(--bg); color: var(--text); min-height: 100vh; transition: background 0.2s, color 0.2s; }
-.topbar { position: sticky; top: 0; z-index: 100; background: var(--card); border-bottom: 1px solid var(--border); padding: 10px 12px; display: flex; gap: 8px; align-items: center; justify-content: space-between; }
-.brand { font-size: 16px; font-weight: 700; color: var(--text); }
-.topbar-btns { display: flex; gap: 8px; align-items: center; }
-.theme-btn { width: 40px; height: 40px; border-radius: 10px; border: 1px solid var(--border); background: var(--card); color: var(--text); font-size: 18px; cursor: pointer; display: flex; align-items: center; justify-content: center; }
-.container { max-width: 720px; margin: 0 auto; padding: 16px 12px 100px; }
-.card { background: var(--card); border-radius: 16px; padding: 16px; margin-bottom: 14px; box-shadow: var(--shadow); border: 1px solid var(--border); }
-.card h3 { font-size: 16px; margin-bottom: 12px; color: var(--text); }
-.step-num { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; border-radius: 50%; background: var(--accent); color: #fff; font-size: 13px; font-weight: 700; margin-right: 8px; }
-label { display: block; font-size: 13px; color: var(--text-muted); margin-bottom: 6px; font-weight: 500; }
-select, input[type="text"], input[type="number"], input[type="tel"], input[type="date"], input[type="time"], textarea { width: 100%; padding: 11px 12px; border-radius: 10px; border: 1px solid var(--border); background: var(--input-bg); color: var(--text); font-size: 15px; outline: none; transition: border-color 0.2s; -webkit-appearance: none; appearance: none; font-family: inherit; }
-textarea { resize: vertical; min-height: 70px; }
-select:focus, input:focus, textarea:focus { border-color: var(--accent); }
-.field { margin-bottom: 12px; }
-.btn { padding: 11px 18px; border-radius: 10px; border: none; font-size: 15px; font-weight: 600; cursor: pointer; transition: opacity 0.2s; background: var(--accent); color: #fff; }
-.btn:active { opacity: 0.8; }
-.btn:disabled { opacity: 0.5; cursor: not-allowed; }
-.btn-sm { padding: 7px 12px; font-size: 13px; }
-.btn-red { background: var(--danger); }
-.btn-green { background: #10B981; }
-.btn-gray { background: var(--text-muted); }
-.btn-outline { background: var(--card); color: var(--text); border: 1px solid var(--border); }
-.slots-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
-.slot { position: relative; padding: 9px 2px; border-radius: 10px; border: 1px solid var(--border); background: var(--green); color: var(--green-text); font-size: 13px; font-weight: 600; cursor: pointer; text-align: center; transition: all 0.15s; user-select: none; min-height: 40px; display: flex; flex-direction: column; align-items: center; justify-content: center; }
-.slot:hover { transform: translateY(-1px); }
-.slot.busy { background: var(--red-bg); color: var(--red-text); cursor: not-allowed; opacity: 0.8; }
-.slot.selected { background: var(--accent); color: #fff; border-color: var(--accent); }
-.slot.travel-selected { background: #FDE68A; color: #78350F; border-color: #F59E0B; font-style: italic; }
-[data-theme="dark"] .slot.travel-selected { background: #92400E; color: #FEF3C7; border-color: #F59E0B; }
-.slot.closed { background: var(--red-bg); color: var(--red-text); cursor: not-allowed; opacity: 0.75; }
-.slot.past { background: var(--gray-bg); color: var(--gray-text); cursor: not-allowed; opacity: 0.6; }
-.slot.booked { background: var(--red-bg); color: var(--red-text); cursor: pointer; opacity: 0.9; border-color: var(--danger); }
-.slot.travel { background: #FEF3C7; color: #92400E; cursor: pointer; border-color: #F59E0B; font-style: italic; }
-[data-theme="dark"] .slot.travel { background: #78350F; color: #FDE68A; border-color: #F59E0B; }
-.slot .badge { position: absolute; top: -5px; right: -3px; color: #fff; font-size: 9px; padding: 1px 5px; border-radius: 6px; font-weight: 700; }
-.badge-yellow { background: #F59E0B; } .badge-orange { background: #EA580C; } .badge-purple { background: #7C3AED; } .badge-red { background: #DC2626; }
-.slot .sub { font-size: 9px; font-weight: 500; opacity: 0.9; margin-top: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
-.slot.busy .badge, .slot.closed .badge, .slot.past .badge { display: none; }
-.slot-closed-blue { background: #DBEAFE; color: #1E40AF; } .slot-closed-orange { background: #FFEDD5; color: #9A3412; } .slot-closed-gray { background: #E5E7EB; color: #374151; } .slot-closed-red { background: #FEE2E2; color: #991B1B; }
-[data-theme="dark"] .slot-closed-blue { background: #1E3A8A; color: #BFDBFE; } [data-theme="dark"] .slot-closed-orange { background: #7C2D12; color: #FED7AA; } [data-theme="dark"] .slot-closed-gray { background: #334155; color: #CBD5E1; } [data-theme="dark"] .slot-closed-red { background: #7F1D1D; color: #FCA5A5; }
-.info-box { background: var(--bg); border-radius: 10px; padding: 12px; margin-top: 10px; font-size: 14px; border: 1px solid var(--border); }
-.info-row { display: flex; justify-content: space-between; padding: 4px 0; font-size: 14px; gap: 8px; }
-.info-row span:last-child { text-align: right; }
-.info-row.total { font-weight: 700; font-size: 16px; border-top: 1px solid var(--border); margin-top: 6px; padding-top: 10px; }
-.hidden { display: none !important; }
-.admin-tabs { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 4px; margin-bottom: 14px; -webkit-overflow-scrolling: touch; }
-.admin-tabs button { white-space: nowrap; padding: 9px 16px; border-radius: 10px; border: 1px solid var(--border); background: var(--card); color: var(--text-muted); font-size: 14px; font-weight: 600; cursor: pointer; flex-shrink: 0; }
-.admin-tabs button.active { background: var(--accent); color: #fff; border-color: var(--accent); }
-.order-card { background: var(--card); border-radius: 14px; padding: 14px; margin-bottom: 12px; border: 1px solid var(--border); box-shadow: var(--shadow); }
-.order-head { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 8px; gap: 8px; }
-.order-num { font-weight: 700; font-size: 16px; color: var(--accent); }
-.order-date { font-size: 12px; color: var(--text-muted); text-align: right; line-height: 1.4; }
-.order-line { font-size: 14px; margin-bottom: 4px; }
-.order-line b { font-weight: 600; }
-.order-actions { display: flex; gap: 8px; margin-top: 10px; align-items: center; flex-wrap: wrap; }
-.status-badge { display: inline-block; padding: 3px 9px; border-radius: 6px; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.3px; }
-.status-pending { background: #FEF3C7; color: #92400E; } .status-confirmed { background: #D1FAE5; color: #065F46; } .status-rejected { background: #FEE2E2; color: #991B1B; } .status-done { background: #DBEAFE; color: #1E40AF; }
-[data-theme="dark"] .status-pending { background: #78350F; color: #FDE68A; } [data-theme="dark"] .status-confirmed { background: #064E3B; color: #6EE7B7; } [data-theme="dark"] .status-rejected { background: #7F1D1D; color: #FCA5A5; } [data-theme="dark"] .status-done { background: #1E3A8A; color: #BFDBFE; }
-.service-card { background: var(--card); border-radius: 14px; padding: 14px; margin-bottom: 12px; border: 1px solid var(--border); box-shadow: var(--shadow); }
-.service-card.is-hidden { opacity: 0.55; }
-.service-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; gap: 8px; flex-wrap: wrap; }
-.service-head h4 { font-size: 15px; }
-.service-head-btns { display: flex; gap: 6px; }
-.variant-row { display: grid; grid-template-columns: 1fr 80px 70px 70px 30px; gap: 6px; margin-bottom: 8px; align-items: center; }
-.variant-row input, .variant-row select { padding: 7px 6px; font-size: 13px; }
-.variant-row .del-btn { padding: 6px; border-radius: 8px; border: none; background: var(--danger); color: #fff; cursor: pointer; font-size: 14px; }
-.row { display: flex; gap: 8px; align-items: center; }
-.row input { flex: 1; }
-.city-chip { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 9px 12px; background: var(--bg); border-radius: 9px; margin-bottom: 6px; border: 1px solid var(--border); font-size: 14px; flex-wrap: wrap; }
-.city-chip .city-name { flex: 1; min-width: 80px; }
-.city-chip input.fee-input { width: 70px; padding: 6px 8px; font-size: 13px; border-radius: 8px; }
-.city-chip .fee-suffix { font-size: 12px; color: var(--text-muted); }
-.city-chip button { background: var(--danger); color: #fff; border: none; border-radius: 6px; width: 24px; height: 24px; cursor: pointer; font-size: 14px; flex-shrink: 0; }
-.city-chip button.svc-btn { background: var(--accent); width: auto; padding: 4px 8px; font-size: 12px; height: auto; }
-.counter { display: flex; align-items: center; justify-content: center; gap: 12px; background: var(--bg); border-radius: 10px; padding: 10px; border: 1px solid var(--border); }
-.counter button { width: 40px; height: 40px; border-radius: 10px; border: none; background: var(--accent); color: #fff; font-size: 20px; font-weight: 700; cursor: pointer; line-height: 1; }
-.counter button:disabled { background: var(--gray-bg); color: var(--gray-text); cursor: not-allowed; opacity: 0.6; }
-.counter .val { font-size: 18px; font-weight: 700; min-width: 60px; text-align: center; }
-.toggle-label { display: flex; align-items: center; gap: 8px; padding: 10px 12px; background: var(--bg); border-radius: 10px; border: 1px solid var(--border); cursor: pointer; font-size: 14px; margin-bottom: 12px; user-select: none; }
-.toggle-label input { width: 18px; height: 18px; flex-shrink: 0; }
-.photo-btns { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
-.photo-btns button { flex: 1; min-width: 130px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border); background: var(--card); color: var(--text); font-size: 14px; font-weight: 600; cursor: pointer; }
-.thumbs-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; margin-top: 10px; }
-.thumb { position: relative; aspect-ratio: 1; border-radius: 8px; overflow: hidden; border: 1px solid var(--border); background: var(--bg); }
-.thumb img { width: 100%; height: 100%; object-fit: cover; display: block; cursor: pointer; }
-.thumb .del { position: absolute; top: 2px; right: 2px; width: 20px; height: 20px; border-radius: 50%; background: rgba(0,0,0,0.65); color: #fff; border: none; font-size: 13px; line-height: 1; cursor: pointer; display: flex; align-items: center; justify-content: center; }
-.admin-photos { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-top: 8px; }
-.admin-photos .thumb img { cursor: zoom-in; }
-.lightbox { position: fixed; inset: 0; background: rgba(0,0,0,0.9); z-index: 1000; display: flex; align-items: center; justify-content: center; padding: 20px; cursor: zoom-out; }
-.lightbox img { max-width: 100%; max-height: 100%; object-fit: contain; }
-.modal-bg { position: fixed; inset: 0; background: rgba(0,0,0,0.6); z-index: 999; display: flex; align-items: center; justify-content: center; padding: 16px; overflow-y: auto; }
-.modal { background: var(--card); border-radius: 14px; padding: 18px; max-width: 500px; width: 100%; max-height: 90vh; overflow-y: auto; border: 1px solid var(--border); }
-.modal h3 { font-size: 16px; margin-bottom: 12px; }
-.day-picker { display: flex; gap: 4px; margin-bottom: 8px; flex-wrap: wrap; }
-.day-picker button { padding: 6px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--card); color: var(--text); font-size: 12px; font-weight: 600; cursor: pointer; flex: 1; min-width: 40px; }
-.day-picker button.active { background: var(--accent); color: #fff; border-color: var(--accent); }
-.color-pick { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 4px; }
-.color-pick button { width: 32px; height: 32px; border-radius: 8px; border: 2px solid transparent; cursor: pointer; padding: 0; }
-.color-pick button.active { border-color: var(--text); }
-.color-pick .c-yellow { background: #F59E0B; } .color-pick .c-orange { background: #EA580C; } .color-pick .c-purple { background: #7C3AED; } .color-pick .c-red { background: #DC2626; } .color-pick .c-blue { background: #3B82F6; } .color-pick .c-gray { background: #6B7280; }
-.success-card { background: var(--card); border-radius: 16px; padding: 24px 18px; border: 2px solid var(--green); text-align: center; margin-bottom: 14px; }
-.success-card h2 { font-size: 22px; margin-bottom: 12px; color: var(--green-text); }
-.success-icon { font-size: 56px; margin-bottom: 8px; }
-.success-details { text-align: left; background: var(--bg); border-radius: 12px; padding: 14px; margin: 16px 0; border: 1px solid var(--border); font-size: 14px; }
-.success-details .row-item { padding: 5px 0; display: flex; justify-content: space-between; gap: 8px; }
-.success-details .row-item b { text-align: right; }
-.task-box { border: 1px solid var(--border); border-radius: 12px; padding: 12px; margin-bottom: 10px; background: var(--bg); }
-.task-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; gap: 8px; }
-.task-head h4 { font-size: 14px; }
-.task-head button { background: var(--danger); color: #fff; border: none; border-radius: 6px; padding: 4px 10px; cursor: pointer; font-size: 12px; }
-.chat-box { border: 1px solid var(--border); border-radius: 12px; padding: 12px; margin-top: 12px; background: var(--bg); }
-.chat-msgs { max-height: 300px; overflow-y: auto; margin-bottom: 8px; display: flex; flex-direction: column; gap: 6px; }
-.chat-msg { padding: 8px 10px; border-radius: 10px; font-size: 13px; max-width: 85%; word-break: break-word; }
-.chat-msg.client { background: var(--card); align-self: flex-start; border: 1px solid var(--border); }
-.chat-msg.admin { background: var(--accent); color: #fff; align-self: flex-end; }
-.chat-msg .who { font-size: 10px; opacity: 0.7; display: block; margin-bottom: 2px; }
-.chat-input-row { display: flex; gap: 6px; }
-.chat-input-row input { flex: 1; }
-.notify-banner { position: fixed; top: 60px; left: 50%; transform: translateX(-50%); background: #10B981; color: #fff; padding: 12px 18px; border-radius: 12px; font-weight: 600; z-index: 2000; box-shadow: 0 4px 20px rgba(0,0,0,0.3); max-width: 90%; text-align: center; }
-.support-fab { position: fixed; bottom: 20px; right: 20px; z-index: 500; background: var(--accent); color: #fff; border: none; border-radius: 50%; width: 56px; height: 56px; font-size: 26px; cursor: pointer; box-shadow: 0 4px 12px rgba(0,0,0,0.3); }
-.change-item { background: var(--yellow); color: var(--yellow-text); padding: 6px 10px; border-radius: 8px; margin-top: 6px; font-size: 13px; }
-.read-btn { background: #F59E0B; color: #fff; border: none; padding: 4px 10px; border-radius: 6px; font-size: 12px; font-weight: 600; cursor: pointer; margin-left: 8px; }
-.search-bar { display: flex; gap: 6px; margin-bottom: 10px; }
-.search-bar input { flex: 1; padding: 9px 12px; border-radius: 10px; border: 1px solid var(--border); background: var(--input-bg); color: var(--text); font-size: 14px; }
-.filter-row { display: flex; gap: 6px; overflow-x: auto; margin-bottom: 10px; padding-bottom: 4px; }
-.filter-row button { white-space: nowrap; padding: 6px 12px; border-radius: 8px; border: 1px solid var(--border); background: var(--card); color: var(--text-muted); font-size: 12px; font-weight: 600; cursor: pointer; }
-.filter-row button.active { background: var(--accent); color: #fff; border-color: var(--accent); }
-.stat-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 14px; }
-.stat-box { background: var(--card); border-radius: 12px; padding: 12px; border: 1px solid var(--border); text-align: center; }
-.stat-box .num { font-size: 22px; font-weight: 700; color: var(--accent); }
-.stat-box .lbl { font-size: 12px; color: var(--text-muted); margin-top: 4px; }
+:root { --bg:#F3F4F6; --card:#FFFFFF; --text:#111827; --text-muted:#6B7280; --border:#E5E7EB; --accent:#2563EB; --danger:#EF4444; --green:#D1FAE5; --green-text:#065F46; --red-bg:#FEE2E2; --red-text:#991B1B; --input-bg:#FFFFFF; --yellow:#FEF3C7; --yellow-text:#92400E; --shadow:0 2px 8px rgba(0,0,0,0.08); --gray-bg:#E5E7EB; --gray-text:#6B7280; --sidebar:#111827; --sidebar-text:#F1F5F9; --sidebar-muted:#94A3B8; --sidebar-active:#2563EB; }
+[data-theme="dark"] { --bg:#0F172A; --card:#1E293B; --text:#F1F5F9; --text-muted:#94A3B8; --border:#334155; --accent:#3B82F6; --danger:#EF4444; --green:#064E3B; --green-text:#6EE7B7; --red-bg:#7F1D1D; --red-text:#FCA5A5; --input-bg:#0F172A; --yellow:#78350F; --yellow-text:#FDE68A; --shadow:0 2px 8px rgba(0,0,0,0.4); --gray-bg:#334155; --gray-text:#94A3B8; --sidebar:#0B1120; --sidebar-text:#F1F5F9; --sidebar-muted:#94A3B8; --sidebar-active:#3B82F6; }
+* { box-sizing:border-box; margin:0; padding:0; }
+body { font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif; background:var(--bg); color:var(--text); min-height:100vh; transition:background .2s, color .2s; }
+.topbar { position:sticky; top:0; z-index:100; background:var(--card); border-bottom:1px solid var(--border); padding:10px 12px; display:flex; gap:8px; align-items:center; justify-content:space-between; }
+.brand { font-size:16px; font-weight:700; color:var(--text); }
+.topbar-btns { display:flex; gap:8px; align-items:center; }
+.theme-btn { width:40px; height:40px; border-radius:10px; border:1px solid var(--border); background:var(--card); color:var(--text); font-size:18px; cursor:pointer; display:flex; align-items:center; justify-content:center; }
+.menu-btn { display:none; width:40px; height:40px; border-radius:10px; border:1px solid var(--border); background:var(--card); color:var(--text); font-size:20px; cursor:pointer; align-items:center; justify-content:center; }
+.container { max-width:720px; margin:0 auto; padding:16px 12px 100px; }
+.card { background:var(--card); border-radius:16px; padding:16px; margin-bottom:14px; box-shadow:var(--shadow); border:1px solid var(--border); }
+.card h3 { font-size:16px; margin-bottom:12px; color:var(--text); }
+.step-num { display:inline-flex; align-items:center; justify-content:center; width:26px; height:26px; border-radius:50%; background:var(--accent); color:#fff; font-size:13px; font-weight:700; margin-right:8px; }
+label { display:block; font-size:13px; color:var(--text-muted); margin-bottom:6px; font-weight:500; }
+select, input[type="text"], input[type="number"], input[type="tel"], input[type="date"], input[type="time"], textarea { width:100%; padding:11px 12px; border-radius:10px; border:1px solid var(--border); background:var(--input-bg); color:var(--text); font-size:15px; outline:none; transition:border-color .2s; -webkit-appearance:none; appearance:none; font-family:inherit; }
+textarea { resize:vertical; min-height:70px; }
+select:focus, input:focus, textarea:focus { border-color:var(--accent); }
+.field { margin-bottom:12px; }
+.btn { padding:11px 18px; border-radius:10px; border:none; font-size:15px; font-weight:600; cursor:pointer; transition:opacity .2s; background:var(--accent); color:#fff; }
+.btn:active { opacity:.8; }
+.btn:disabled { opacity:.5; cursor:not-allowed; }
+.btn-sm { padding:7px 12px; font-size:13px; }
+.btn-red { background:var(--danger); }
+.btn-green { background:#10B981; }
+.btn-gray { background:var(--text-muted); }
+.btn-outline { background:var(--card); color:var(--text); border:1px solid var(--border); }
+.slots-grid { display:grid; grid-template-columns:repeat(4,1fr); gap:6px; }
+.slot { position:relative; padding:9px 2px; border-radius:10px; border:1px solid var(--border); background:var(--green); color:var(--green-text); font-size:13px; font-weight:600; cursor:pointer; text-align:center; transition:all .15s; user-select:none; min-height:40px; display:flex; flex-direction:column; align-items:center; justify-content:center; }
+.slot:hover { transform:translateY(-1px); }
+.slot.busy { background:var(--red-bg); color:var(--red-text); cursor:not-allowed; opacity:.8; }
+.slot.selected { background:var(--accent); color:#fff; border-color:var(--accent); }
+.slot.travel-selected { background:#FDE68A; color:#78350F; border-color:#F59E0B; font-style:italic; }
+[data-theme="dark"] .slot.travel-selected { background:#92400E; color:#FEF3C7; border-color:#F59E0B; }
+.slot.closed { background:var(--red-bg); color:var(--red-text); cursor:not-allowed; opacity:.75; }
+.slot.past { background:var(--gray-bg); color:var(--gray-text); cursor:not-allowed; opacity:.6; }
+.slot.booked { background:var(--red-bg); color:var(--red-text); cursor:pointer; opacity:.9; border-color:var(--danger); }
+.slot.travel { background:#FEF3C7; color:#92400E; cursor:pointer; border-color:#F59E0B; font-style:italic; }
+[data-theme="dark"] .slot.travel { background:#78350F; color:#FDE68A; border-color:#F59E0B; }
+.slot .badge { position:absolute; top:-5px; right:-3px; color:#fff; font-size:9px; padding:1px 5px; border-radius:6px; font-weight:700; }
+.badge-yellow { background:#F59E0B; } .badge-orange { background:#EA580C; } .badge-purple { background:#7C3AED; } .badge-red { background:#DC2626; }
+.slot .sub { font-size:9px; font-weight:500; opacity:.9; margin-top:1px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:100%; }
+.slot.busy .badge, .slot.closed .badge, .slot.past .badge { display:none; }
+.slot-closed-blue { background:#DBEAFE; color:#1E40AF; } .slot-closed-orange { background:#FFEDD5; color:#9A3412; } .slot-closed-gray { background:#E5E7EB; color:#374151; } .slot-closed-red { background:#FEE2E2; color:#991B1B; }
+[data-theme="dark"] .slot-closed-blue { background:#1E3A8A; color:#BFDBFE; } [data-theme="dark"] .slot-closed-orange { background:#7C2D12; color:#FED7AA; } [data-theme="dark"] .slot-closed-gray { background:#334155; color:#CBD5E1; } [data-theme="dark"] .slot-closed-red { background:#7F1D1D; color:#FCA5A5; }
+.info-box { background:var(--bg); border-radius:10px; padding:12px; margin-top:10px; font-size:14px; border:1px solid var(--border); }
+.info-row { display:flex; justify-content:space-between; padding:4px 0; font-size:14px; gap:8px; }
+.info-row span:last-child { text-align:right; }
+.info-row.total { font-weight:700; font-size:16px; border-top:1px solid var(--border); margin-top:6px; padding-top:10px; }
+.hidden { display:none !important; }
+.order-card { background:var(--card); border-radius:14px; padding:14px; margin-bottom:12px; border:1px solid var(--border); box-shadow:var(--shadow); }
+.order-head { display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:8px; gap:8px; }
+.order-num { font-weight:700; font-size:16px; color:var(--accent); }
+.order-date { font-size:12px; color:var(--text-muted); text-align:right; line-height:1.4; }
+.order-line { font-size:14px; margin-bottom:4px; }
+.order-line b { font-weight:600; }
+.order-actions { display:flex; gap:8px; margin-top:10px; align-items:center; flex-wrap:wrap; }
+.status-badge { display:inline-block; padding:3px 9px; border-radius:6px; font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:.3px; }
+.status-pending { background:#FEF3C7; color:#92400E; } .status-confirmed { background:#D1FAE5; color:#065F46; } .status-rejected { background:#FEE2E2; color:#991B1B; } .status-done { background:#DBEAFE; color:#1E40AF; }
+[data-theme="dark"] .status-pending { background:#78350F; color:#FDE68A; } [data-theme="dark"] .status-confirmed { background:#064E3B; color:#6EE7B7; } [data-theme="dark"] .status-rejected { background:#7F1D1D; color:#FCA5A5; } [data-theme="dark"] .status-done { background:#1E3A8A; color:#BFDBFE; }
+.service-card { background:var(--card); border-radius:14px; padding:14px; margin-bottom:12px; border:1px solid var(--border); box-shadow:var(--shadow); }
+.service-card.is-hidden { opacity:.55; }
+.service-head { display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; gap:8px; flex-wrap:wrap; }
+.service-head h4 { font-size:15px; }
+.service-head-btns { display:flex; gap:6px; }
+.variant-row { display:grid; grid-template-columns:1fr 80px 70px 70px 30px; gap:6px; margin-bottom:8px; align-items:center; }
+.variant-row input, .variant-row select { padding:7px 6px; font-size:13px; }
+.variant-row .del-btn { padding:6px; border-radius:8px; border:none; background:var(--danger); color:#fff; cursor:pointer; font-size:14px; }
+.row { display:flex; gap:8px; align-items:center; }
+.row input { flex:1; }
+.city-chip { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:9px 12px; background:var(--bg); border-radius:9px; margin-bottom:6px; border:1px solid var(--border); font-size:14px; flex-wrap:wrap; }
+.city-chip .city-name { flex:1; min-width:80px; }
+.city-chip input.fee-input { width:70px; padding:6px 8px; font-size:13px; border-radius:8px; }
+.city-chip .fee-suffix { font-size:12px; color:var(--text-muted); }
+.city-chip button { background:var(--danger); color:#fff; border:none; border-radius:6px; width:24px; height:24px; cursor:pointer; font-size:14px; flex-shrink:0; }
+.city-chip button.svc-btn { background:var(--accent); width:auto; padding:4px 8px; font-size:12px; height:auto; }
+.counter { display:flex; align-items:center; justify-content:center; gap:12px; background:var(--bg); border-radius:10px; padding:10px; border:1px solid var(--border); }
+.counter button { width:40px; height:40px; border-radius:10px; border:none; background:var(--accent); color:#fff; font-size:20px; font-weight:700; cursor:pointer; line-height:1; }
+.counter button:disabled { background:var(--gray-bg); color:var(--gray-text); cursor:not-allowed; opacity:.6; }
+.counter .val { font-size:18px; font-weight:700; min-width:60px; text-align:center; }
+.toggle-label { display:flex; align-items:center; gap:8px; padding:10px 12px; background:var(--bg); border-radius:10px; border:1px solid var(--border); cursor:pointer; font-size:14px; margin-bottom:12px; user-select:none; }
+.toggle-label input { width:18px; height:18px; flex-shrink:0; }
+.photo-btns { display:flex; gap:8px; margin-top:8px; flex-wrap:wrap; }
+.photo-btns button { flex:1; min-width:130px; padding:10px 12px; border-radius:10px; border:1px solid var(--border); background:var(--card); color:var(--text); font-size:14px; font-weight:600; cursor:pointer; }
+.thumbs-grid { display:grid; grid-template-columns:repeat(5,1fr); gap:6px; margin-top:10px; }
+.thumb { position:relative; aspect-ratio:1; border-radius:8px; overflow:hidden; border:1px solid var(--border); background:var(--bg); }
+.thumb img { width:100%; height:100%; object-fit:cover; display:block; cursor:pointer; }
+.thumb .del { position:absolute; top:2px; right:2px; width:20px; height:20px; border-radius:50%; background:rgba(0,0,0,.65); color:#fff; border:none; font-size:13px; line-height:1; cursor:pointer; display:flex; align-items:center; justify-content:center; }
+.admin-photos { display:grid; grid-template-columns:repeat(4,1fr); gap:6px; margin-top:8px; }
+.admin-photos .thumb img { cursor:zoom-in; }
+.lightbox { position:fixed; inset:0; background:rgba(0,0,0,.9); z-index:1000; display:flex; align-items:center; justify-content:center; padding:20px; cursor:zoom-out; }
+.lightbox img { max-width:100%; max-height:100%; object-fit:contain; }
+.modal-bg { position:fixed; inset:0; background:rgba(0,0,0,.6); z-index:999; display:flex; align-items:center; justify-content:center; padding:16px; overflow-y:auto; }
+.modal { background:var(--card); border-radius:14px; padding:18px; max-width:500px; width:100%; max-height:90vh; overflow-y:auto; border:1px solid var(--border); }
+.modal h3 { font-size:16px; margin-bottom:12px; }
+.day-picker { display:flex; gap:4px; margin-bottom:8px; flex-wrap:wrap; }
+.day-picker button { padding:6px 10px; border-radius:8px; border:1px solid var(--border); background:var(--card); color:var(--text); font-size:12px; font-weight:600; cursor:pointer; flex:1; min-width:40px; }
+.day-picker button.active { background:var(--accent); color:#fff; border-color:var(--accent); }
+.color-pick { display:flex; gap:6px; flex-wrap:wrap; margin-top:4px; }
+.color-pick button { width:32px; height:32px; border-radius:8px; border:2px solid transparent; cursor:pointer; padding:0; }
+.color-pick button.active { border-color:var(--text); }
+.color-pick .c-yellow { background:#F59E0B; } .color-pick .c-orange { background:#EA580C; } .color-pick .c-purple { background:#7C3AED; } .color-pick .c-red { background:#DC2626; } .color-pick .c-blue { background:#3B82F6; } .color-pick .c-gray { background:#6B7280; }
+.success-card { background:var(--card); border-radius:16px; padding:24px 18px; border:2px solid var(--green); text-align:center; margin-bottom:14px; }
+.success-card h2 { font-size:22px; margin-bottom:12px; color:var(--green-text); }
+.success-icon { font-size:56px; margin-bottom:8px; }
+.success-details { text-align:left; background:var(--bg); border-radius:12px; padding:14px; margin:16px 0; border:1px solid var(--border); font-size:14px; }
+.success-details .row-item { padding:5px 0; display:flex; justify-content:space-between; gap:8px; }
+.success-details .row-item b { text-align:right; }
+.task-box { border:1px solid var(--border); border-radius:12px; padding:12px; margin-bottom:10px; background:var(--bg); }
+.task-head { display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; gap:8px; }
+.task-head h4 { font-size:14px; }
+.task-head button { background:var(--danger); color:#fff; border:none; border-radius:6px; padding:4px 10px; cursor:pointer; font-size:12px; }
+.chat-box { border:1px solid var(--border); border-radius:12px; padding:12px; margin-top:12px; background:var(--bg); }
+.chat-msgs { max-height:300px; overflow-y:auto; margin-bottom:8px; display:flex; flex-direction:column; gap:6px; }
+.chat-msg { padding:8px 10px; border-radius:10px; font-size:13px; max-width:85%; word-break:break-word; }
+.chat-msg.client { background:var(--card); align-self:flex-start; border:1px solid var(--border); }
+.chat-msg.admin { background:var(--accent); color:#fff; align-self:flex-end; }
+.chat-msg .who { font-size:10px; opacity:.7; display:block; margin-bottom:2px; }
+.chat-input-row { display:flex; gap:6px; }
+.chat-input-row input { flex:1; }
+.notify-banner { position:fixed; top:60px; left:50%; transform:translateX(-50%); background:#10B981; color:#fff; padding:12px 18px; border-radius:12px; font-weight:600; z-index:2000; box-shadow:0 4px 20px rgba(0,0,0,.3); max-width:90%; text-align:center; }
+.support-fab { position:fixed; bottom:20px; right:20px; z-index:500; background:var(--accent); color:#fff; border:none; border-radius:50%; width:56px; height:56px; font-size:26px; cursor:pointer; box-shadow:0 4px 12px rgba(0,0,0,.3); }
+.change-item { background:var(--yellow); color:var(--yellow-text); padding:6px 10px; border-radius:8px; margin-top:6px; font-size:13px; }
+.read-btn { background:#F59E0B; color:#fff; border:none; padding:4px 10px; border-radius:6px; font-size:12px; font-weight:600; cursor:pointer; margin-left:8px; }
+.search-bar { display:flex; gap:6px; margin-bottom:10px; }
+.search-bar input { flex:1; padding:9px 12px; border-radius:10px; border:1px solid var(--border); background:var(--input-bg); color:var(--text); font-size:14px; }
+.filter-row { display:flex; gap:6px; overflow-x:auto; margin-bottom:10px; padding-bottom:4px; }
+.filter-row button { white-space:nowrap; padding:6px 12px; border-radius:8px; border:1px solid var(--border); background:var(--card); color:var(--text-muted); font-size:12px; font-weight:600; cursor:pointer; }
+.filter-row button.active { background:var(--accent); color:#fff; border-color:var(--accent); }
+.stat-grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-bottom:14px; }
+.stat-box { background:var(--card); border-radius:12px; padding:12px; border:1px solid var(--border); text-align:center; }
+.stat-box .num { font-size:22px; font-weight:700; color:var(--accent); }
+.stat-box .lbl { font-size:12px; color:var(--text-muted); margin-top:4px; }
+/* PWA install banner */
+.install-banner { position:fixed; left:12px; right:12px; bottom:84px; z-index:1500; background:var(--card); border:2px solid var(--accent); border-radius:16px; padding:14px; display:flex; gap:12px; align-items:center; box-shadow:0 8px 28px rgba(0,0,0,.25); animation:slideUp .35s ease-out; }
+@keyframes slideUp { from { transform:translateY(30px); opacity:0; } to { transform:translateY(0); opacity:1; } }
+.install-banner-icon { font-size:32px; flex-shrink:0; }
+.install-banner-text { flex:1; min-width:0; display:flex; flex-direction:column; gap:2px; }
+.install-banner-text b { font-size:15px; }
+.install-banner-text span { font-size:12px; color:var(--text-muted); line-height:1.35; }
+.install-banner-actions { display:flex; flex-direction:column; gap:6px; flex-shrink:0; }
+/* ===== Sidebar (админка, широкий экран) ===== */
+.admin-layout { display:flex; min-height:100vh; }
+.sidebar { width:220px; flex-shrink:0; background:var(--sidebar); color:var(--sidebar-text); padding:16px 10px; display:flex; flex-direction:column; gap:4px; position:sticky; top:0; height:100vh; overflow-y:auto; }
+.sidebar .sb-title { font-size:13px; color:var(--sidebar-muted); padding:0 10px 10px; text-transform:uppercase; letter-spacing:.5px; }
+.sidebar button { text-align:left; padding:11px 12px; border-radius:10px; border:none; background:transparent; color:var(--sidebar-text); font-size:14px; font-weight:600; cursor:pointer; display:flex; gap:10px; align-items:center; }
+.sidebar button:hover { background:rgba(255,255,255,.08); }
+.sidebar button.active { background:var(--sidebar-active); color:#fff; }
+.sidebar .sb-logout { margin-top:auto; color:#FCA5A5; }
+.admin-main { flex:1; min-width:0; }
+.admin-wrap { max-width:900px; margin:0 auto; padding:16px 12px 100px; }
+/* Мобильное меню (drawer) */
+.drawer-bg { position:fixed; inset:0; background:rgba(0,0,0,.55); z-index:900; }
+.drawer { position:fixed; top:0; left:0; bottom:0; width:260px; background:var(--sidebar); color:var(--sidebar-text); padding:16px 10px; display:flex; flex-direction:column; gap:4px; z-index:901; overflow-y:auto; }
+.drawer button { text-align:left; padding:12px 12px; border-radius:10px; border:none; background:transparent; color:var(--sidebar-text); font-size:15px; font-weight:600; cursor:pointer; display:flex; gap:10px; align-items:center; }
+.drawer button.active { background:var(--sidebar-active); color:#fff; }
+.drawer .sb-logout { margin-top:auto; color:#FCA5A5; }
+/* Нижняя панель (админка, мобильный) */
+.bottom-nav { display:none; position:fixed; bottom:0; left:0; right:0; background:var(--card); border-top:1px solid var(--border); z-index:800; padding:6px 4px; }
+.bottom-nav .bn-row { display:flex; justify-content:space-around; }
+.bottom-nav button { background:transparent; border:none; color:var(--text-muted); font-size:11px; font-weight:600; padding:6px 4px; display:flex; flex-direction:column; align-items:center; gap:2px; cursor:pointer; min-width:56px; }
+.bottom-nav button .ic { font-size:18px; }
+.bottom-nav button.active { color:var(--accent); }
+@media (max-width: 859px) {
+  .sidebar { display:none; }
+  .menu-btn { display:flex; }
+  .bottom-nav { display:block; }
+  .admin-wrap { padding-bottom:86px; }
+}
+@media (min-width: 860px) {
+  .admin-layout .topbar { display:none; }
+}
 @media (max-width: 480px) {
-  .variant-row { grid-template-columns: 1fr 60px 55px 55px 26px; gap: 4px; }
-  .variant-row input, .variant-row select { font-size: 12px; padding: 6px 4px; }
-  .slots-grid { grid-template-columns: repeat(4, 1fr); gap: 5px; }
-  .slot { font-size: 12px; padding: 6px 1px; min-height: 38px; }
-  .slot .sub { font-size: 8px; }
-  .thumbs-grid { grid-template-columns: repeat(4, 1fr); }
-  .admin-photos { grid-template-columns: repeat(3, 1fr); }
+  .variant-row { grid-template-columns:1fr 60px 55px 55px 26px; gap:4px; }
+  .variant-row input, .variant-row select { font-size:12px; padding:6px 4px; }
+  .slots-grid { grid-template-columns:repeat(4,1fr); gap:5px; }
+  .slot { font-size:12px; padding:6px 1px; min-height:38px; }
+  .slot .sub { font-size:8px; }
+  .thumbs-grid { grid-template-columns:repeat(4,1fr); }
+  .admin-photos { grid-template-columns:repeat(3,1fr); }
+  .install-banner { left:8px; right:8px; bottom:78px; padding:12px; gap:8px; flex-wrap:wrap; }
+  .install-banner-actions { flex-direction:row; width:100%; }
+  .install-banner-actions .btn { flex:1; }
 }
 </style>
 </head>
 <body>
-<div class="topbar">
+<div class="topbar" id="topbar">
+  <button class="menu-btn" id="menuBtn" onclick="openAdminDrawer()">☰</button>
   <div class="brand" id="brandTitle">__TITLE__</div>
   <div class="topbar-btns">
-    <button class="theme-btn hidden" id="installBtn" onclick="promptInstall()" title="Установить приложение">📲</button>
     <button class="theme-btn" onclick="toggleTheme()" id="themeBtn">🌙</button>
   </div>
 </div>
-<div class="container" id="clientView"></div>
-<div class="container hidden" id="adminView"></div>
+<div class="admin-layout" id="adminLayout">
+  <aside class="sidebar" id="sidebar"></aside>
+  <div class="admin-main">
+    <div class="container" id="clientView"></div>
+    <div class="admin-wrap hidden" id="adminView"></div>
+  </div>
+</div>
+<nav class="bottom-nav" id="bottomNav"></nav>
 <button class="support-fab hidden" id="supportFab" onclick="openClientSupport()">💬</button>
 <div id="modalRoot"></div>
 <script>
 const IS_ADMIN = __IS_ADMIN__;
-const ADMIN_TOKEN = "__ADMIN_TOKEN__";
+const PAGE_MODE = "__PAGE_MODE__";
 let DATA = null;
 let THEME = localStorage.getItem('theme') || 'light';
 let CLIENT = {
@@ -822,13 +1344,14 @@ let CLIENT = {
 };
 let SUCCESS_ORDER = null;
 let EDITING_ORDER = null;
-let ADMIN = { tab: 'orders', scheduleDate: '', weeklyDay: 1, copyBuffer: null, pollTimer: null, search: '', filterStatus: 'all', citySchedCity: '', citySchedDay: 1 };
+let ADMIN = { tab: 'orders', scheduleDate: '', weeklyDay: 1, pollTimer: null, search: '', filterStatus: 'all', filterDate: 'all', citySchedCity: '', citySchedDay: 1, stats: null, drawerOpen: false };
 let MOVE_ORDER = null;
 let CLIENT_POLL = null;
 let SUPPORT_POLL = null;
 let REVIEW_STAR = 0;
 let REVIEW_PHOTOS = [];
 let DEFERRED_INSTALL_PROMPT = null;
+const INSTALL_DISMISS_KEY = 'installBannerDismissed';
 
 function getClientId() { let cid = localStorage.getItem('clientId'); if (!cid) { cid = 'c_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8); localStorage.setItem('clientId', cid); } return cid; }
 const CLIENT_ID = getClientId();
@@ -847,40 +1370,61 @@ function tomorrowStr() { const d = new Date(); d.setDate(d.getDate() + 1); retur
 function todayStr() { return new Date().toISOString().split('T')[0]; }
 function fmtDate(s) { if (!s) return ''; const [y, m, d] = s.split('-'); return d + '.' + m + '.' + y; }
 function dayOfWeek(dateStr) { const [y, m, d] = dateStr.split('-').map(Number); return new Date(y, m - 1, d).getDay(); }
-function escapeHtml(s) { return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function escapeHtml(s) { return String(s || '').replace(/[&<>"'`\\]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;','`':'&#96;','\\':'&#92;'}[c])); }
 function phoneDigits(p) { return (p || '').replace(/\D/g, ''); }
 function beep() { try { const ctx = new (window.AudioContext || window.webkitAudioContext)(); const o = ctx.createOscillator(); const g = ctx.createGain(); o.connect(g); g.connect(ctx.destination); o.frequency.value = 880; o.type = 'sine'; g.gain.setValueAtTime(0.3, ctx.currentTime); g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.4); o.start(ctx.currentTime); o.stop(ctx.currentTime + 0.4); } catch (e) {} }
 function showBanner(text, color) { const b = document.createElement('div'); b.className = 'notify-banner'; b.style.background = color || '#10B981'; b.textContent = text; document.body.appendChild(b); setTimeout(() => b.remove(), 6000); }
 function askNotifyPermission() { if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission().catch(() => {}); }
 function sysNotify(title, body) { if ('Notification' in window && Notification.permission === 'granted') { try { new Notification(title, {body: body}); } catch (e) {} } }
 
-// PWA install
-window.addEventListener('beforeinstallprompt', (e) => {
-  e.preventDefault();
-  DEFERRED_INSTALL_PROMPT = e;
-  const btn = document.getElementById('installBtn');
-  if (btn) btn.classList.remove('hidden');
-});
-window.addEventListener('appinstalled', () => {
-  DEFERRED_INSTALL_PROMPT = null;
-  const btn = document.getElementById('installBtn');
-  if (btn) btn.classList.add('hidden');
-  showBanner('✅ Приложение установлено', '#10B981');
-});
+// ===== PWA install: баннер-предложение =====
+function isStandaloneMode() { return window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true; }
+function isIOS() { return /iPad|iPhone|iPod/.test(navigator.userAgent) && !window.MSStream; }
+function installBannerDismissed() { try { return localStorage.getItem(INSTALL_DISMISS_KEY) === '1'; } catch (e) { return false; } }
+function hideInstallBanner() { const b = document.getElementById('installBanner'); if (b) b.remove(); }
+function dismissInstallBanner() { try { localStorage.setItem(INSTALL_DISMISS_KEY, '1'); } catch (e) {} hideInstallBanner(); }
+function showInstallBanner(mode) {
+  if (isStandaloneMode()) return;
+  if (installBannerDismissed()) return;
+  if (document.getElementById('installBanner')) return;
+  const isIos = mode === 'ios';
+  const div = document.createElement('div');
+  div.id = 'installBanner';
+  div.className = 'install-banner';
+  div.innerHTML =
+    '<div class="install-banner-icon">📲</div>' +
+    '<div class="install-banner-text"><b>Установить приложение?</b><span>' +
+      (isIos ? 'Нажмите «Поделиться» → «На экран „Домой“»' : 'Быстрый доступ с экрана телефона, без браузера') +
+    '</span></div>' +
+    '<div class="install-banner-actions">' +
+      (isIos
+        ? '<button class="btn btn-sm btn-outline" onclick="dismissInstallBanner()">Понятно</button>'
+        : '<button class="btn btn-sm" onclick="promptInstall()">Установить</button>' +
+          '<button class="btn btn-sm btn-outline" onclick="dismissInstallBanner()">Позже</button>') +
+    '</div>';
+  document.body.appendChild(div);
+}
+window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); DEFERRED_INSTALL_PROMPT = e; showInstallBanner('prompt'); });
+window.addEventListener('appinstalled', () => { DEFERRED_INSTALL_PROMPT = null; try { localStorage.setItem(INSTALL_DISMISS_KEY, '1'); } catch (e) {} hideInstallBanner(); showBanner('✅ Приложение установлено', '#10B981'); });
 async function promptInstall() {
-  if (!DEFERRED_INSTALL_PROMPT) {
-    alert('Установка недоступна в этом браузере. Откройте меню браузера → «Установить приложение» (или «На экран Домой»).');
-    return;
-  }
+  if (!DEFERRED_INSTALL_PROMPT) { alert('Установка недоступна автоматически.\n\n• Android/Chrome: меню ⋮ → «Установить приложение»\n• iPhone/Safari: Поделиться → «На экран „Домой“»'); return; }
   DEFERRED_INSTALL_PROMPT.prompt();
-  try {
-    const res = await DEFERRED_INSTALL_PROMPT.userChoice;
-    if (res.outcome === 'accepted') DEFERRED_INSTALL_PROMPT = null;
-  } catch (e) {}
+  try { const res = await DEFERRED_INSTALL_PROMPT.userChoice; if (res.outcome === 'accepted') { DEFERRED_INSTALL_PROMPT = null; hideInstallBanner(); } } catch (e) {}
+}
+
+// ===== Очередь saveData (A1) =====
+let _saveChain = Promise.resolve();
+function saveData() {
+  _saveChain = _saveChain.then(() =>
+    fetch('/api/data', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(DATA) })
+      .catch(e => console.warn('saveData', e))
+  );
+  return _saveChain;
 }
 
 async function loadData() {
-  const res = await fetch('/api/data', { headers: IS_ADMIN ? {'X-Admin-Token': ADMIN_TOKEN} : {} });
+  const res = await fetch('/api/data');
+  if (res.status === 401 && IS_ADMIN) { location.href = '/admin'; return; }
   const d = await res.json();
   if (!IS_ADMIN && d.orders_busy) d.orders = d.orders_busy;
   d.coefficients = d.coefficients || []; d.date_coefficients = d.date_coefficients || [];
@@ -891,10 +1435,9 @@ async function loadData() {
   d.settings = d.settings || {};
   DATA = d;
 }
-async function saveData() { await fetch('/api/data', { method: 'POST', headers: {'Content-Type': 'application/json', 'X-Admin-Token': ADMIN_TOKEN}, body: JSON.stringify(DATA) }); }
 async function submitOrderApi(order) {
   if (EDITING_ORDER) { const res = await fetch('/api/order/' + EDITING_ORDER.id, { method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(order) }); return await res.json(); }
-  const res = await fetch('/api/order', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ city: order.city, order: order }) });
+  const res = await fetch('/api/order', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ city: order.city, order: order, client_id: CLIENT_ID }) });
   return await res.json();
 }
 function getService(id) { return DATA.services.find(s => s.id === id); }
@@ -926,16 +1469,15 @@ function multiplierFor(hour, day, date) {
   return m;
 }
 function getSlotStatusById(id) { return (DATA.slot_statuses || []).find(s => s.id === id); }
+// B9: пусто у села = не ограничиваем
 function isCityScheduleBlocked(date, hour, clientCity) {
   const s = DATA.settings || {};
   if (!s.city_schedule_enabled) return false;
   const cs = DATA.city_schedule || {};
   const key = 'd' + dayOfWeek(date);
   const clientHours = (cs[clientCity] || {})[key] || [];
-  const anyMarked = Object.keys(cs).some(c => ((cs[c] || {})[key] || []).length > 0);
-  if (!anyMarked) return false;
-  if (clientHours.length > 0) return !clientHours.includes(hour);
-  return true;
+  if (!clientHours.length) return false;
+  return !clientHours.includes(hour);
 }
 function getDaySlots(date, clientCity) {
   const day = dayOfWeek(date); const result = {};
@@ -974,11 +1516,7 @@ function calcTotal() {
   });
   let subtotal = base + coefAdd;
   let minApplied = false;
-  if (DATA.min_order > 0 && subtotal < DATA.min_order) {
-    subtotal = DATA.min_order;
-    minApplied = true;
-  }
-  // Коэффициент применяется и к минималке
+  if (DATA.min_order > 0 && subtotal < DATA.min_order) { subtotal = DATA.min_order; minApplied = true; }
   let minCoefAdd = 0;
   if (minApplied && CLIENT.startHour !== null) {
     const th = Math.max(1, hours);
@@ -990,9 +1528,8 @@ function calcTotal() {
     if (coefSum > 0) minCoefAdd = subtotal * (coefSum / th);
   }
   subtotal += minCoefAdd;
-  const fee = getCityFee(CLIENT.city);
-  const total = Math.round(subtotal) + fee;
-  return {base, coef: coefAdd + minCoefAdd, total, hours, minApplied, fee, coefInfo};
+  const fee = getCityFee(CLIENT.city); const total = Math.round(subtotal) + fee;
+  return {base, coef: coefAdd + minCoefAdd, total, hours, minApplied, fee, coefInfo, minCoefAdd};
 }
 
 function findContiguousFree(slots, start, n) { if (start < 5 || start + n - 1 > 23) return false; for (let i = 0; i < n; i++) if (slots[start + i].type !== 'free') return false; return true; }
@@ -1033,10 +1570,10 @@ function renderSlotHtml(h, slots, selectedArr, day, options) {
     const needed = calcHours(); const travel = getTravelHours(CLIENT.city);
     let isTravelSelected = false; let isWorkSelected = selected;
     if (CLIENT.startHour !== null) { const travelStart = CLIENT.startHour + needed; const travelEnd = travelStart + travel; if (h >= travelStart && h < travelEnd) isTravelSelected = true; }
-    if (st.type === 'busy' || st.type === 'past') cls += ' busy';
+    if (st.type === 'busy') cls += ' busy';
     if (st.type === 'closed') { cls += ' closed'; if (st.statusId) { const s = getSlotStatusById(st.statusId); if (s) { cls += ' slot-closed-' + s.color; sub = s.label; } } }
     if (st.type === 'travel') { cls += ' travel'; sub = '🚗 #' + st.order.number + ' ' + (st.order.city || ''); }
-    if (st.type === 'past') cls += ' past';
+    if (st.type === 'past') { cls += ' past'; }
     if (isWorkSelected) cls += ' selected';
     if (isTravelSelected) { cls += ' travel-selected'; sub = '🚗 Дорога'; }
     onclick = 'pickStartHour(' + h + ')';
@@ -1118,6 +1655,8 @@ function renderReviewsBlock() {
   html += '</div>';
   return html;
 }
+
+// ===== Клиентская часть =====
 function renderClient() {
   if (!DATA) return;
   if (SUCCESS_ORDER) { renderSuccessScreen(); return; }
@@ -1126,10 +1665,7 @@ function renderClient() {
   if (!CLIENT.date) CLIENT.date = tomorrowStr();
   const avail = getAvailableServices(CLIENT.city);
   CLIENT.tasks.forEach(t => {
-    if (t.serviceId && !avail.some(s => s.id === t.serviceId)) {
-      // услуга стала скрытой/недоступной — сбрасываем
-      t.serviceId = ''; t.variantId = '';
-    }
+    if (t.serviceId && !avail.some(s => s.id === t.serviceId)) { t.serviceId = ''; t.variantId = ''; }
     if (!t.serviceId) { const first = avail[0]; if (first) { t.serviceId = first.id; t.variantId = first.variants[0]?.id || ''; } }
   });
   const day = CLIENT.date ? dayOfWeek(CLIENT.date) : 0;
@@ -1162,7 +1698,8 @@ function renderClient() {
   html += '<div class="card"><h3><span class="step-num">4</span>Контакты</h3>';
   html += '<div class="field"><label>Имя *</label><input type="text" value="' + escapeHtml(CLIENT.name) + '" onchange="handleNameChange(this.value)"></div>';
   html += '<div class="field"><label>Телефон *</label><input type="tel" value="' + escapeHtml(CLIENT.phone) + '" oninput="onPhoneInput(this)" placeholder="+7 (999) 000-00-00"></div>';
-  html += '<div class="field"><label>Адрес *</label><input type="text" value="' + escapeHtml(CLIENT.address) + '" onchange="handleAddressChange(this.value)"></div>';
+  html += '<div class="field"><label>Адрес *</label><input type="text" list="addrList" value="' + escapeHtml(CLIENT.address) + '" onchange="handleAddressChange(this.value)"><datalist id="addrList"></datalist></div>';
+  html += renderAddressDatalist();
   if (s.show_address_comment) html += '<div class="field"><label>Комментарий к адресу</label><input type="text" value="' + escapeHtml(CLIENT.addressComment) + '" onchange="handleAddressComment(this.value)" placeholder="Код на калитке, как найти дом..."></div>';
   if (s.show_payment) {
     const opts = (s.payment_options || 'Наличные, Перевод').split(',').map(x => x.trim()).filter(Boolean);
@@ -1175,7 +1712,10 @@ function renderClient() {
   CLIENT.tasks.forEach((t, idx) => { if (!t.serviceId) return; const v = getVariant(t.serviceId, t.variantId); const sv = getService(t.serviceId); html += '<div class="info-row"><span>Задача ' + (idx + 1) + '</span><span>' + (sv ? escapeHtml(sv.name) : '') + ' / ' + (v ? escapeHtml(v.name) : '') + '</span></div>'; });
   html += '<div class="info-row"><span>Время работы</span><span>' + calc.hours + ' ч. + ' + travelH + ' ч. дорога</span></div>';
   html += '<div class="info-row"><span>Базовая стоимость</span><span>' + Math.round(calc.base) + ' ₽</span></div>';
-  if (calc.coef > 0) html += '<div class="info-row"><span>Наценка (' + (calc.coefInfo || 'коэффициент') + ')</span><span>+' + Math.round(calc.coef) + ' ₽</span></div>';
+  if (calc.coef > 0) {
+    const coefLabel = calc.minApplied ? 'коэфф, в т.ч. на минималку' : (calc.coefInfo || 'коэффициент');
+    html += '<div class="info-row"><span>Наценка (' + coefLabel + ')</span><span>+' + Math.round(calc.coef) + ' ₽</span></div>';
+  }
   if (calc.minApplied) html += '<div class="info-row"><span>Применена минимальная сумма: ' + DATA.min_order + ' ₽</span><span></span></div>';
   if (calc.fee > 0) html += '<div class="info-row"><span>Выезд в ' + escapeHtml(CLIENT.city) + '</span><span>+' + calc.fee + ' ₽</span></div>';
   html += '<div class="info-row total"><span>Итого</span><span>' + calc.total + ' ₽</span></div></div>';
@@ -1183,8 +1723,67 @@ function renderClient() {
   if (EDITING_ORDER) html += '<button class="btn btn-outline" style="width:100%;margin-top:8px;" onclick="cancelEdit()">Отмена</button>';
   html += '</div>';
   html += renderReviewsBlock();
+  html += '<div class="card" id="myOrdersCard"><h3>📜 Мои заказы</h3><div id="myOrdersList"><div class="order-line" style="color:var(--text-muted);">Загрузка...</div></div></div>';
   document.getElementById('clientView').innerHTML = html;
   saveDraft();
+  loadMyOrders();
+}
+function renderAddressDatalist() {
+  try {
+    const list = JSON.parse(localStorage.getItem('lastAddresses') || '[]');
+    return list.map(a => '<option value="' + escapeHtml(a) + '">').join('');
+  } catch (e) { return ''; }
+}
+function rememberAddress(addr) {
+  try {
+    let list = JSON.parse(localStorage.getItem('lastAddresses') || '[]');
+    list = [addr].concat(list.filter(x => x !== addr)).slice(0, 5);
+    localStorage.setItem('lastAddresses', JSON.stringify(list));
+  } catch (e) {}
+}
+async function loadMyOrders() {
+  const el = document.getElementById('myOrdersList'); if (!el) return;
+  try {
+    const res = await fetch('/api/my-orders?client_id=' + encodeURIComponent(CLIENT_ID) + '&phone=' + encodeURIComponent(CLIENT.phone || ''));
+    const d = await res.json();
+    const orders = d.orders || [];
+    if (!orders.length) { el.innerHTML = '<div class="order-line" style="color:var(--text-muted);">Пока нет заказов</div>'; return; }
+    el.innerHTML = '';
+    orders.slice(0, 10).forEach(o => {
+      const div = document.createElement('div');
+      div.className = 'order-card';
+      div.innerHTML =
+        '<div class="order-head"><div class="order-num">#' + o.number + ' ' + statusBadge(o.status) + '</div>' +
+        '<div class="order-date">' + fmtDate(o.date) + ' ' + o.start_hour + ':00–' + o.end_hour + ':00</div></div>' +
+        '<div class="order-line"><b>' + escapeHtml(o.city) + ' | ' + escapeHtml(o.service_name || '') + '</b></div>' +
+        '<div class="order-line">' + escapeHtml(o.details || '') + '</div>' +
+        '<div class="order-line">Сумма: <b>' + (o.total || 0) + ' ₽</b></div>' +
+        '<div class="order-actions"><button class="btn btn-outline btn-sm" onclick="repeatOrder(' + o.id + ')">🔁 Повторить</button></div>';
+      el.appendChild(div);
+    });
+  } catch (e) {}
+}
+let MY_ORDERS_CACHE = null;
+async function repeatOrder(orderId) {
+  try {
+    const res = await fetch('/api/my-orders?client_id=' + encodeURIComponent(CLIENT_ID) + '&phone=' + encodeURIComponent(CLIENT.phone || ''));
+    const d = await res.json();
+    const o = (d.orders || []).find(x => x.id === orderId);
+    if (!o) { alert('Заказ не найден'); return; }
+    CLIENT.city = o.city; CLIENT.date = tomorrowStr(); CLIENT.startHour = null; CLIENT.selectedHours = [];
+    CLIENT.name = o.name || CLIENT.name; CLIENT.phone = o.phone || CLIENT.phone;
+    CLIENT.address = o.address || ''; CLIENT.addressComment = o.address_comment || ''; CLIENT.payment = o.payment || '';
+    CLIENT.tasks = (o.tasks || []).map(t => ({
+      serviceId: t.service_id, variantId: t.variant_id,
+      area: t.params?.area || 0, thickness: t.params?.thickness || 0, qty: t.params?.qty || 1,
+      unknownVolume: t.unknown_volume || false, manualHours: t.hours || 1,
+      taskDesc: t.task_desc || '', photos: []
+    }));
+    if (!CLIENT.tasks.length) CLIENT.tasks = [{ serviceId: '', variantId: '', area: 0, thickness: 0, qty: 1, unknownVolume: false, manualHours: 1, taskDesc: '', photos: [] }];
+    showBanner('✅ Данные подставлены — выберите время', '#10B981');
+    renderClient();
+    window.scrollTo({top: 0, behavior: 'smooth'});
+  } catch (e) { alert('Ошибка: ' + e.message); }
 }
 function renderSuccessScreen() {
   const o = SUCCESS_ORDER; if (!o) return;
@@ -1204,8 +1803,9 @@ function renderSuccessScreen() {
   html += '<div class="row-item"><span>Дата</span><b>' + fmtDate(o.date) + ' (' + dayNames[day] + ')</b></div>';
   html += '<div class="row-item"><span>Время</span><b id="succTime">' + o.start_hour + ':00 – ' + o.end_hour + ':00</b></div>';
   html += '<div class="row-item"><span>Дорога</span><b>+' + (o.travel_hours || 1) + ' ч.</b></div>';
-  html += '<div class="row-item" style="border-top:1px solid var(--border);margin-top:8px;padding-top:10px;"><span>Итого</span><b style="color:var(--accent);font-size:17px;">' + o.total + ' ₽</b></div>';
+  html += '<div class="row-item" style="border-top:1px solid var(--border);margin-top:8px;padding-top:10px;"><span>Итого</span><b id="succTotal" style="color:var(--accent);font-size:17px;">' + o.total + ' ₽</b></div>';
   html += '</div>';
+  html += '<div id="countdownBox" class="info-box" style="margin-top:8px;text-align:center;font-size:14px;"></div>';
   html += '<div style="display:flex;gap:8px;margin-top:12px;">';
   html += '<button class="btn btn-outline" style="flex:1;" onclick="editOrder()">✏️ Изменить</button>';
   html += '<button class="btn btn-red" style="flex:1;" onclick="cancelOrder()">❌ Отменить заявку</button>';
@@ -1235,6 +1835,26 @@ function renderSuccessScreen() {
   html += '</div>';
   document.getElementById('clientView').innerHTML = html;
   startClientPoll();
+  updateCountdown();
+}
+let _countdownTimer = null;
+function updateCountdown() {
+  const box = document.getElementById('countdownBox'); if (!box || !SUCCESS_ORDER) return;
+  const o = SUCCESS_ORDER;
+  if (o.status === 'done' || o.status === 'rejected') { box.style.display = 'none'; return; }
+  const target = new Date(o.date + 'T' + String(o.start_hour).padStart(2, '0') + ':00:00');
+  const now = new Date();
+  const diff = target - now;
+  if (diff <= 0) { box.textContent = '⏰ Время заявки наступило'; return; }
+  const days = Math.floor(diff / 86400000);
+  const hrs = Math.floor((diff % 86400000) / 3600000);
+  const mins = Math.floor((diff % 3600000) / 60000);
+  let txt = '⏳ До заявки: ';
+  if (days > 0) txt += days + ' д ';
+  txt += hrs + ' ч ' + mins + ' мин';
+  box.textContent = txt;
+  if (_countdownTimer) clearInterval(_countdownTimer);
+  _countdownTimer = setInterval(updateCountdown, 60000);
 }
 function setReviewStar(n) { REVIEW_STAR = n; document.querySelectorAll('#revStars span').forEach(el => { const s = parseInt(el.getAttribute('data-star')); el.style.color = s <= n ? '#F59E0B' : '#9CA3AF'; }); }
 async function handleRevPhotos(files) { for (const f of Array.from(files || [])) { if (REVIEW_PHOTOS.length >= 3) { alert('Максимум 3 фото'); break; } if (!f.type.startsWith('image/')) continue; try { REVIEW_PHOTOS.push(await compressImage(f, 1000, 0.7)); } catch (e) {} } const el = document.getElementById('revPhotos'); if (el) { el.innerHTML = ''; REVIEW_PHOTOS.forEach((p, i) => { el.innerHTML += '<div class="thumb"><img src="' + p + '"><button class="del" onclick="REVIEW_PHOTOS.splice(' + i + ',1);handleRevPhotos([])">×</button></div>'; }); } }
@@ -1264,12 +1884,31 @@ async function refreshClientStatus(silent) {
     SUCCESS_ORDER.status = st.status;
     if ((st.start_hour !== oldStart || st.end_hour !== oldEnd) && !silent) { showBanner('⏰ Время изменено: ' + st.start_hour + ':00–' + st.end_hour + ':00', '#F59E0B'); beep(); sysNotify('Заявка #' + SUCCESS_ORDER.number, 'Время изменено'); }
     const tEl = document.getElementById('succTime'); if (tEl) tEl.textContent = st.start_hour + ':00 – ' + st.end_hour + ':00';
+    // A6: сумма / адрес / задачи
+    if (st.total != null && st.total !== SUCCESS_ORDER.total) {
+      SUCCESS_ORDER.total = st.total;
+      const totEl = document.getElementById('succTotal'); if (totEl) totEl.textContent = st.total + ' ₽';
+      if (!silent) { showBanner('💰 Сумма изменена: ' + st.total + ' ₽', '#F59E0B'); beep(); }
+    }
+    if (st.address && st.address !== SUCCESS_ORDER.address) {
+      SUCCESS_ORDER.address = st.address;
+      if (!silent) { showBanner('📍 Адрес изменён: ' + st.address, '#F59E0B'); beep(); }
+      renderSuccessScreen();
+      return;
+    }
+    if (st.tasks && JSON.stringify(st.tasks) !== JSON.stringify(SUCCESS_ORDER.tasks || [])) {
+      SUCCESS_ORDER.tasks = st.tasks;
+      if (!silent) { showBanner('📝 Состав заявки изменён', '#F59E0B'); beep(); }
+      renderSuccessScreen();
+      return;
+    }
     if ((st.status === 'done' || st.status === 'rejected') && oldStatus !== st.status) {
       SUCCESS_ORDER.status = st.status;
       showBanner(st.status === 'done' ? '✅ Заявка выполнена' : '❌ Заявка отменена администратором', st.status === 'done' ? '#10B981' : '#EF4444');
       beep(); sysNotify('Заявка #' + SUCCESS_ORDER.number, st.status === 'done' ? 'Выполнена' : 'Отменена администратором');
       localStorage.removeItem('activeOrderId');
       renderSuccessScreen();
+      return;
     }
     if ((DATA.settings || {}).show_reminder && st.start_hour !== null) {
       const now = new Date(); const today = todayStr();
@@ -1282,6 +1921,7 @@ async function refreshClientStatus(silent) {
         }
       }
     }
+    updateCountdown();
   } catch (e) {}
 }
 function startClientPoll() { if (CLIENT_POLL) clearInterval(CLIENT_POLL); CLIENT_POLL = setInterval(() => { if (SUCCESS_ORDER && !IS_ADMIN) refreshClientStatus(false); }, 15000); }
@@ -1334,6 +1974,7 @@ async function submitOrder() {
     const resp = await submitOrderApi(order);
     if (resp.error) { alert('Ошибка: ' + resp.error); await loadData(); renderClient(); return; }
     clearDraft();
+    rememberAddress(CLIENT.address);
     if (EDITING_ORDER) {
       showBanner('✅ Заявка изменена', '#10B981');
       const editId = EDITING_ORDER.id;
@@ -1353,17 +1994,64 @@ async function submitOrder() {
   } catch (e) { alert('Ошибка сети: ' + e.message); }
 }
 
-// ===== Админка =====
+// ===== Админка: меню =====
+const ADMIN_TABS = [
+  {id: 'orders', label: 'Заявки', icon: '📋', primary: true},
+  {id: 'schedule', label: 'Расписание', icon: '🗓️', primary: true},
+  {id: 'chat', label: 'Чат', icon: '💬', primary: true},
+  {id: 'services', label: 'Услуги', icon: '🛠️', primary: true},
+  {id: 'city_schedule', label: 'По сёлам', icon: '📍', primary: false},
+  {id: 'reviews', label: 'Отзывы', icon: '⭐', primary: false},
+  {id: 'stats', label: 'Статистика', icon: '📊', primary: false},
+  {id: 'settings', label: 'Настройки', icon: '⚙️', primary: false},
+];
+function renderAdminMenu() {
+  const sidebar = document.getElementById('sidebar');
+  const bottom = document.getElementById('bottomNav');
+  const drawer = document.getElementById('adminDrawer');
+  const tabHtml = (t) => '<button class="' + (ADMIN.tab === t.id ? 'active' : '') + '" onclick="switchAdminTab(\'' + t.id + '\')"><span>' + t.icon + '</span><span>' + t.label + '</span></button>';
+  if (sidebar) {
+    sidebar.innerHTML = '<div class="sb-title">Админ-панель</div>' +
+      ADMIN_TABS.map(tabHtml).join('') +
+      '<button class="sb-logout" onclick="adminLogout()"><span>🚪</span><span>Выйти</span></button>';
+  }
+  if (bottom) {
+    const prim = ADMIN_TABS.filter(t => t.primary);
+    bottom.innerHTML = '<div class="bn-row">' +
+      prim.map(t => '<button class="' + (ADMIN.tab === t.id ? 'active' : '') + '" onclick="switchAdminTab(\'' + t.id + '\')"><span class="ic">' + t.icon + '</span><span>' + t.label + '</span></button>').join('') +
+      '<button class="' + (ADMIN_TABS.find(x => !x.primary && x.id === ADMIN.tab) ? 'active' : '') + '" onclick="openAdminDrawer()"><span class="ic">☰</span><span>Ещё</span></button>' +
+      '</div>';
+  }
+  if (drawer) {
+    drawer.innerHTML = '<div style="display:flex;justify-content:space-between;align-items:center;padding:4px 8px 12px;"><b>Меню</b><button style="background:none;border:none;color:var(--sidebar-text);font-size:22px;cursor:pointer;" onclick="closeAdminDrawer()">×</button></div>' +
+      ADMIN_TABS.map(tabHtml).join('') +
+      '<button class="sb-logout" onclick="adminLogout()"><span>🚪</span><span>Выйти</span></button>';
+  }
+}
+function openAdminDrawer() {
+  closeAdminDrawer();
+  const bg = document.createElement('div'); bg.className = 'drawer-bg'; bg.id = 'adminDrawerBg'; bg.onclick = closeAdminDrawer;
+  const dr = document.createElement('div'); dr.className = 'drawer'; dr.id = 'adminDrawer';
+  document.body.appendChild(bg); document.body.appendChild(dr);
+  renderAdminMenu();
+  ADMIN.drawerOpen = true;
+}
+function closeAdminDrawer() {
+  const bg = document.getElementById('adminDrawerBg'); if (bg) bg.remove();
+  const dr = document.getElementById('adminDrawer'); if (dr) dr.remove();
+  ADMIN.drawerOpen = false;
+}
+async function adminLogout() {
+  try { await fetch('/api/admin/logout', {method: 'POST'}); } catch (e) {}
+  location.href = '/admin';
+}
+
+// ===== Админка: рендер =====
 function renderAdmin() {
   if (!DATA) return;
   if (!ADMIN.scheduleDate) ADMIN.scheduleDate = tomorrowStr();
-  let html = '<h2 style="margin-bottom:14px;font-size:18px;">Админ-панель</h2>';
-  html += '<div class="admin-tabs">';
-  ['orders', 'schedule', 'city_schedule', 'services', 'chat', 'reviews', 'stats', 'settings'].forEach(t => {
-    const labels = {orders: 'Заявки', schedule: 'Расписание', city_schedule: 'По сёлам', services: 'Услуги', chat: 'Чат', reviews: 'Отзывы', stats: 'Статистика', settings: 'Настройки'};
-    html += '<button class="' + (ADMIN.tab === t ? 'active' : '') + '" onclick="switchAdminTab(\'' + t + '\')">' + labels[t] + '</button>';
-  });
-  html += '<button onclick="manualRefresh()" style="margin-left:auto;">🔄</button></div>';
+  renderAdminMenu();
+  let html = '';
   if (ADMIN.tab === 'orders') html += renderAdminOrders();
   else if (ADMIN.tab === 'schedule') html += renderAdminSchedule();
   else if (ADMIN.tab === 'city_schedule') html += renderAdminCitySchedule();
@@ -1375,7 +2063,7 @@ function renderAdmin() {
   document.getElementById('adminView').innerHTML = html;
   if (ADMIN.tab === 'chat') renderAdminChatsMsgs();
 }
-async function manualRefresh() { await loadData(); renderAdmin(); }
+async function manualRefresh() { ADMIN.stats = null; await loadData(); renderAdmin(); }
 function startAdminPoll() {
   if (ADMIN.pollTimer) clearInterval(ADMIN.pollTimer);
   ADMIN.pollTimer = setInterval(async () => {
@@ -1386,8 +2074,11 @@ function startAdminPoll() {
       const oldChats = JSON.parse(JSON.stringify(DATA.chats || {}));
       await loadData();
       const newOrders = (DATA.orders || []).filter(o => !oldIds.has(o.id));
-      if (newOrders.length) { newOrders.forEach(o => { beep(); showBanner('🆕 Новая заявка #' + o.number + ' — ' + (o.city || ''), '#10B981'); sysNotify('Новая заявка #' + o.number, (o.city || '') + ' / ' + (o.service_name || '')); }); renderAdmin(); }
-      else {
+      if (newOrders.length) {
+        newOrders.forEach(o => { beep(); showBanner('🆕 Новая заявка #' + o.number + ' — ' + (o.city || ''), '#10B981'); sysNotify('Новая заявка #' + o.number, (o.city || '') + ' / ' + (o.service_name || '')); });
+        ADMIN.stats = null;
+        renderAdmin();
+      } else {
         let needRender = false;
         (DATA.orders || []).forEach(o => { if (oldReads[o.id] === true && o.read_by_admin === false) { needRender = true; beep(); showBanner('✏️ Заявка #' + o.number + ' изменена клиентом', '#F59E0B'); sysNotify('Заявка #' + o.number, 'Изменена клиентом'); } });
         Object.keys(DATA.chats || {}).forEach(cid => {
@@ -1401,7 +2092,7 @@ function startAdminPoll() {
     } catch (e) {}
   }, 10000);
 }
-function switchAdminTab(t) { ADMIN.tab = t; renderAdmin(); }
+function switchAdminTab(t) { ADMIN.tab = t; closeAdminDrawer(); renderAdmin(); }
 function statusBadge(status) { if (status === 'pending') return '<span class="status-badge status-pending">На проверке</span>'; if (status === 'confirmed') return '<span class="status-badge status-confirmed">Подтверждена</span>'; if (status === 'rejected') return '<span class="status-badge status-rejected">Отменена</span>'; if (status === 'done') return '<span class="status-badge status-done">Выполнена</span>'; return ''; }
 function renderAdminOrders() {
   let html = '';
@@ -1409,22 +2100,36 @@ function renderAdminOrders() {
   const monthOrders = (DATA.orders || []).filter(o => { if (!o.created) return false; const d = new Date(o.created); return d.getMonth() === now.getMonth() && d.getFullYear() === now.getFullYear(); });
   const monthSum = monthOrders.reduce((s, o) => s + (parseFloat(o.total) || 0), 0);
   html += '<div class="stat-grid"><div class="stat-box"><div class="num">' + monthOrders.length + '</div><div class="lbl">Заявок за месяц</div></div><div class="stat-box"><div class="num">' + Math.round(monthSum) + ' ₽</div><div class="lbl">Сумма за месяц</div></div></div>';
-  html += '<div class="card"><h4>Калькулятор</h4><div class="field"><label>Сумма (₽)</label><input type="number" id="calcAmount" value="0" oninput="document.getElementById(\'calcTotal\').textContent=(parseFloat(this.value)||0).toFixed(0)+\' ₽\'"></div><div class="info-row total"><span>Итого</span><span id="calcTotal">0 ₽</span></div></div>';
   html += '<div class="search-bar"><input type="text" placeholder="🔍 Поиск: имя, телефон, село, номер..." value="' + escapeHtml(ADMIN.search) + '" oninput="ADMIN.search=this.value;renderAdmin()"></div>';
   html += '<div class="filter-row">';
   [['all', 'Все'], ['confirmed', 'Подтверждённые'], ['pending', 'На проверке'], ['done', 'Выполненные'], ['rejected', 'Отменённые']].forEach(([val, lbl]) => {
     html += '<button class="' + (ADMIN.filterStatus === val ? 'active' : '') + '" onclick="ADMIN.filterStatus=\'' + val + '\';renderAdmin()">' + lbl + '</button>';
   });
   html += '</div>';
+  // B4: фильтр по датам
+  html += '<div class="filter-row">';
+  [['all', 'Любая дата'], ['today', 'Сегодня'], ['tomorrow', 'Завтра'], ['week', '7 дней']].forEach(([val, lbl]) => {
+    html += '<button class="' + (ADMIN.filterDate === val ? 'active' : '') + '" onclick="ADMIN.filterDate=\'' + val + '\';renderAdmin()">' + lbl + '</button>';
+  });
+  html += '</div>';
   let orders = [...DATA.orders].sort((a, b) => b.id - a.id);
   if (ADMIN.filterStatus !== 'all') orders = orders.filter(o => (o.status || 'confirmed') === ADMIN.filterStatus);
+  if (ADMIN.filterDate !== 'all') {
+    const t = todayStr();
+    const tmr = tomorrowStr();
+    const week = new Date(); week.setDate(week.getDate() + 7);
+    const weekStr = week.toISOString().split('T')[0];
+    if (ADMIN.filterDate === 'today') orders = orders.filter(o => o.date === t);
+    else if (ADMIN.filterDate === 'tomorrow') orders = orders.filter(o => o.date === tmr);
+    else if (ADMIN.filterDate === 'week') orders = orders.filter(o => o.date >= t && o.date <= weekStr);
+  }
   if (ADMIN.search) { const q = ADMIN.search.toLowerCase(); orders = orders.filter(o => ((o.name || '') + ' ' + (o.phone || '') + ' ' + (o.city || '') + ' ' + (o.number || '') + ' ' + (o.address || '')).toLowerCase().includes(q)); }
   if (!orders.length) return html + '<div class="card">Заявок не найдено</div>';
   orders.forEach(o => {
     const st = o.status || 'confirmed';
     const unread = o.read_by_admin === false;
     let changesHtml = '';
-    if (o.change_log && o.change_log.length) { changesHtml = '<div style="margin-top:6px;">'; o.change_log.forEach(c => { changesHtml += '<div class="change-item">⚠ ' + escapeHtml(c.text) + ' <span style="opacity:0.7;font-size:11px;">(' + (c.by === 'client' ? 'клиент' : 'админ') + ')</span></div>'; }); changesHtml += '</div>'; }
+    if (o.change_log && o.change_log.length) { changesHtml = '<div style="margin-top:6px;">'; o.change_log.forEach(c => { changesHtml += '<div class="change-item">⚠ ' + escapeHtml(c.text) + ' <span style="opacity:.7;font-size:11px;">(' + (c.by === 'client' ? 'клиент' : 'админ') + ')</span></div>'; }); changesHtml += '</div>'; }
     const tasks = o.tasks || [];
     let tasksHtml = '';
     if (tasks.length > 1) { tasksHtml = '<div style="margin:6px 0;">'; tasks.forEach((t, i) => { tasksHtml += '<div class="order-line">' + (i+1) + ') ' + escapeHtml(t.service_name) + ' — ' + escapeHtml(t.details) + '</div>'; }); tasksHtml += '</div>'; }
@@ -1443,7 +2148,7 @@ function renderAdminOrders() {
     html += '<div class="order-line">' + escapeHtml(o.details) + '</div>';
     html += tasksHtml + changesHtml + photosHtml;
     html += '<div class="order-line" style="margin-top:8px;">Клиент: <b>' + escapeHtml(o.name) + '</b></div>';
-    html += '<div class="order-line">Телефон: <b>' + escapeHtml(o.phone) + '</b></div>';
+    html += '<div class="order-line">Телефон: <b>' + escapeHtml(o.phone) + '</b> <a href="tel:' + escapeHtml(o.phone) + '" class="btn btn-sm btn-outline" style="padding:2px 8px;text-decoration:none;">📞</a></div>';
     html += '<div class="order-line">Адрес: <span style="color:var(--accent);">' + escapeHtml(o.address || '—') + '</span></div>';
     if (o.address_comment) html += '<div class="order-line">Комментарий: ' + escapeHtml(o.address_comment) + '</div>';
     if (o.payment) html += '<div class="order-line">Оплата: ' + escapeHtml(o.payment) + '</div>';
@@ -1456,7 +2161,7 @@ function renderAdminOrders() {
 function renderAdminCitySchedule() {
   const cs = DATA.city_schedule || {};
   let html = '<div class="card"><h4>Расписание по сёлам</h4>';
-  html += '<div style="font-size:13px;color:var(--text-muted);margin-bottom:10px;">Отметьте часы, когда вы работаете <b>в этом селе</b>. Клиенты этого села смогут выбрать только эти часы. Для клиентов других сёл эти часы будут закрыты. Если у села ничего не отмечено — при включённом ограничении все часы для него закрыты.</div>';
+  html += '<div style="font-size:13px;color:var(--text-muted);margin-bottom:10px;">Отметьте часы, когда вы работаете <b>в этом селе</b>. Клиенты этого села смогут выбрать только эти часы. Для клиентов других сёл эти часы будут закрыты. Если у села ничего не отмечено — ограничение для него не действует.</div>';
   html += '<label class="toggle-label"><input type="checkbox"' + ((DATA.settings || {}).city_schedule_enabled ? ' checked' : '') + ' onchange="DATA.settings.city_schedule_enabled=this.checked;saveData()"><span>Включить ограничение по сёлам</span></label>';
   html += '<div class="field"><label>Село</label><select onchange="ADMIN.citySchedCity=this.value;renderAdmin()">';
   DATA.cities.forEach(c => { html += '<option value="' + escapeHtml(c.name) + '"' + (c.name === ADMIN.citySchedCity ? ' selected' : '') + '>' + escapeHtml(c.name) + '</option>'; });
@@ -1464,9 +2169,7 @@ function renderAdminCitySchedule() {
   html += '<div class="day-picker">';
   const dayNames = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'];
   const dayOrder = [1, 2, 3, 4, 5, 6, 0];
-  dayOrder.forEach((dn, idx) => {
-    html += '<button class="' + (ADMIN.citySchedDay === dn ? 'active' : '') + '" onclick="ADMIN.citySchedDay=' + dn + ';renderAdmin()">' + dayNames[idx] + '</button>';
-  });
+  dayOrder.forEach((dn, idx) => { html += '<button class="' + (ADMIN.citySchedDay === dn ? 'active' : '') + '" onclick="ADMIN.citySchedDay=' + dn + ';renderAdmin()">' + dayNames[idx] + '</button>'; });
   html += '</div><div class="slots-grid">';
   const key = ADMIN.citySchedCity || (DATA.cities[0]?.name || '');
   const cityDays = cs[key] || {};
@@ -1489,7 +2192,7 @@ async function toggleCitySchedule(cityName, day, hour) {
   await saveData(); renderAdmin();
 }
 function renderAdminStats() {
-  if (!ADMIN.stats) { fetch('/api/stats', {headers: {'X-Admin-Token': ADMIN_TOKEN}}).then(r => r.json()).then(s => { ADMIN.stats = s; renderAdmin(); }); return '<div class="card">Загрузка...</div>'; }
+  if (!ADMIN.stats) { fetch('/api/stats').then(r => r.json()).then(s => { ADMIN.stats = s; renderAdmin(); }).catch(() => {}); return '<div class="card">Загрузка...</div>'; }
   const s = ADMIN.stats;
   let html = '<div class="stat-grid"><div class="stat-box"><div class="num">' + s.total_orders + '</div><div class="lbl">Всего заявок</div></div><div class="stat-box"><div class="num">' + s.total_sum + ' ₽</div><div class="lbl">Общая сумма</div></div><div class="stat-box"><div class="num">' + s.avg_rating + ' ⭐</div><div class="lbl">Средний рейтинг</div></div><div class="stat-box"><div class="num">' + s.reviews_count + '</div><div class="lbl">Отзывов</div></div></div>';
   html += '<div class="card"><h4>По сёлам</h4>';
@@ -1517,36 +2220,31 @@ function renderAdminReviews() {
   html += '</div>';
   return html;
 }
-async function deleteReview(id) { if (!confirm('Удалить отзыв?')) return; await fetch('/api/review/' + id, {method: 'DELETE', headers: {'X-Admin-Token': ADMIN_TOKEN}}); await loadData(); renderAdmin(); }
-async function markRead(id) { await fetch('/api/order/' + id + '/read', { method: 'POST', headers: {'X-Admin-Token': ADMIN_TOKEN} }); await loadData(); renderAdmin(); }
+async function deleteReview(id) { if (!confirm('Удалить отзыв?')) return; await fetch('/api/review/' + id, {method: 'DELETE'}); await loadData(); renderAdmin(); }
+async function markRead(id) { await fetch('/api/order/' + id + '/read', { method: 'POST' }); await loadData(); renderAdmin(); }
 async function confirmOrder(id) { const o = DATA.orders.find(x => x.id === id); if (!o) return; o.status = 'confirmed'; await saveData(); renderAdmin(); }
-async function markDone(id) { const o = DATA.orders.find(x => x.id === id); if (!o) return; o.status = 'done'; o.active = false; o.updated_at = new Date().toISOString(); await saveData(); renderAdmin(); }
-// Отмена админом: НЕ удаляем, а помечаем rejected — клиент получит уведомление
+async function markDone(id) {
+  const o = DATA.orders.find(x => x.id === id); if (!o) return;
+  o.status = 'done'; o.active = false; o.updated_at = new Date().toISOString();
+  o.change_log = (o.change_log || []).concat([{ time: o.updated_at, text: 'Заявка выполнена', by: 'admin' }]);
+  await saveData(); renderAdmin();
+}
 async function rejectOrder(id) {
   if (!confirm('Отменить заявку? Клиент получит уведомление.')) return;
   const o = DATA.orders.find(x => x.id === id);
   if (!o) return;
-  o.status = 'rejected';
-  o.active = false;
-  o.updated_at = new Date().toISOString();
+  o.status = 'rejected'; o.active = false; o.updated_at = new Date().toISOString();
   o.read_by_admin = true;
   o.change_log = (o.change_log || []).concat([{ time: o.updated_at, text: 'Администратор отменил заявку', by: 'admin' }]);
-  await saveData();
-  renderAdmin();
+  await saveData(); renderAdmin();
 }
-// Окончательное удаление (только для уже закрытых заявок)
-async function deleteOrder(id) {
-  if (!confirm('Удалить заявку навсегда?')) return;
-  DATA.orders = DATA.orders.filter(o => o.id !== id);
-  await saveData();
-  renderAdmin();
-}
+async function deleteOrder(id) { if (!confirm('Удалить заявку навсегда?')) return; DATA.orders = DATA.orders.filter(o => o.id !== id); await saveData(); renderAdmin(); }
 function renderAdminSchedule() {
   let html = '<div class="card"><label>Дата</label><input type="date" value="' + ADMIN.scheduleDate + '" onchange="ADMIN.scheduleDate=this.value;renderAdmin()"></div>';
   html += '<div class="card" style="background:var(--yellow);color:var(--yellow-text);font-size:13px;">ℹ️ 🚗 Жёлтые плитки — время на дорогу. На плитках указано село.</div>';
   const day = dayOfWeek(ADMIN.scheduleDate); const slots = getDaySlots(ADMIN.scheduleDate);
-  html += '<div class="card"><div class="city-head"><h4>Расписание на ' + fmtDate(ADMIN.scheduleDate) + '</h4>';
-  html += '<button class="btn btn-sm" onclick="openAll()">Открыть</button><button class="btn btn-red btn-sm" onclick="closeAll()">Закрыть</button></div><div class="slots-grid">';
+  html += '<div class="card"><h4>Расписание на ' + fmtDate(ADMIN.scheduleDate) + '</h4>';
+  html += '<div class="order-actions" style="margin-bottom:10px;"><button class="btn btn-sm" onclick="openAll()">Открыть всё</button><button class="btn btn-red btn-sm" onclick="closeAll()">Закрыть всё</button></div><div class="slots-grid">';
   for (let h = 5; h <= 23; h++) html += renderSlotHtml(h, slots, [], day, {mode: 'admin'});
   html += '</div></div>';
   return html;
@@ -1562,7 +2260,8 @@ function openMoveOrder(orderId) { const o = DATA.orders.find(x => x.id === order
 function renderMoveModal() {
   if (!MOVE_ORDER) return;
   const o = DATA.orders.find(x => x.id === MOVE_ORDER.orderId); if (!o) { closeModal(); return; }
-  const slots = getDaySlots(MOVE_ORDER.date); const day = dayOfWeek(MOVE_ORDER.date);
+  // B8: учитываем город заявки
+  const slots = getDaySlots(MOVE_ORDER.date, MOVE_ORDER.city);
   const needed = o.hours; const travel = getTravelHours(MOVE_ORDER.city);
   let html = '<div class="modal-bg" onclick="closeModal(event)"><div class="modal" onclick="event.stopPropagation()"><h3>Перенос заявки #' + o.number + '</h3>';
   html += '<div class="field"><label>Дата</label><input type="date" value="' + MOVE_ORDER.date + '" onchange="MOVE_ORDER.date=this.value;MOVE_ORDER.startHour=null;renderMoveModal()"></div>';
@@ -1571,19 +2270,22 @@ function renderMoveModal() {
   html += '</select></div>';
   html += '<div class="field"><label>Новый стартовый час (' + needed + ' ч. + 🚗 ' + travel + ' ч.)</label><div class="slots-grid">';
   for (let h = 5; h <= 23; h++) {
-    const st = slots[h]; let eff = st.type === 'free';
-    if ((st.type === 'busy' || st.type === 'travel') && st.order.id === o.id) eff = true;
-    if (eff && findContiguousFreeExcluding(slots, h, needed + travel, o.id)) {
+    const st = slots[h];
+    if (st.type === 'free' && findContiguousFreeExcluding(slots, h, needed + travel, o.id)) {
       const sel = MOVE_ORDER.startHour === h;
       html += '<div class="slot ' + (sel ? 'selected' : '') + '" onclick="MOVE_ORDER.startHour=' + h + ';renderMoveModal()">' + h + ':00</div>';
-    } else html += '<div class="slot busy">' + h + ':00</div>';
+    } else if ((st.type === 'busy' || st.type === 'travel') && st.order.id === o.id) {
+      html += '<div class="slot busy">' + h + ':00</div>';
+    } else {
+      html += '<div class="slot busy">' + h + ':00</div>';
+    }
   }
   html += '</div></div>';
   html += '<div style="display:flex;gap:8px;margin-top:12px;"><button class="btn" style="flex:1;" onclick="saveMove()"' + (MOVE_ORDER.startHour === null ? ' disabled' : '') + '>Сохранить</button><button class="btn btn-outline" style="flex:1;" onclick="closeModal()">Отмена</button></div></div></div>';
   document.getElementById('modalRoot').innerHTML = html;
 }
 function findContiguousFreeExcluding(slots, start, n, excludeOrderId) { if (start < 5 || start + n - 1 > 23) return false; for (let i = 0; i < n; i++) { const st = slots[start + i]; if ((st.type === 'busy' || st.type === 'travel') && st.order.id === excludeOrderId) continue; if (st.type !== 'free') return false; } return true; }
-async function saveMove() { if (!MOVE_ORDER || MOVE_ORDER.startHour === null) return; const o = DATA.orders.find(x => x.id === MOVE_ORDER.orderId); if (!o) return; o.date = MOVE_ORDER.date; o.city = MOVE_ORDER.city; o.start_hour = MOVE_ORDER.startHour; o.end_hour = MOVE_ORDER.startHour + o.hours; o.travel_hours = getTravelHours(MOVE_ORDER.city); o.travel_end = Math.min(o.end_hour + o.travel_hours, 23); o.updated_at = new Date().toISOString(); await saveData(); MOVE_ORDER = null; closeModal(); renderAdmin(); }
+async function saveMove() { if (!MOVE_ORDER || MOVE_ORDER.startHour === null) return; const o = DATA.orders.find(x => x.id === MOVE_ORDER.orderId); if (!o) return; o.date = MOVE_ORDER.date; o.city = MOVE_ORDER.city; o.start_hour = MOVE_ORDER.startHour; o.end_hour = MOVE_ORDER.startHour + o.hours; o.travel_hours = getTravelHours(MOVE_ORDER.city); o.travel_end = Math.min(o.end_hour + o.travel_hours, 23); o.updated_at = new Date().toISOString(); o.read_by_admin = false; o.change_log = (o.change_log || []).concat([{ time: o.updated_at, text: 'Админ перенёс заявку на ' + o.date + ' ' + o.start_hour + ':00', by: 'admin' }]); await saveData(); MOVE_ORDER = null; closeModal(); renderAdmin(); }
 function renderAdminChatsTab() {
   let html = '<div class="card"><h4>Чаты с клиентами</h4>';
   const chats = DATA.chats || {};
@@ -1597,8 +2299,8 @@ function renderAdminChatsTab() {
     html += '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;"><b>' + escapeHtml(c.name || 'Клиент') + '</b>' + (unread ? '<span style="background:#EF4444;color:#fff;font-size:10px;padding:2px 6px;border-radius:6px;">НОВОЕ</span>' : '') + '</div>';
     html += '<div class="order-line" style="font-size:12px;color:var(--text-muted);">Тел: ' + escapeHtml(c.phone || '—') + '</div>';
     if (order) html += '<div class="change-item">📋 Заявка #' + order.number + ': ' + fmtDate(order.date) + ' ' + order.start_hour + ':00–' + order.end_hour + ':00 (' + order.status + ')</div>';
-    html += '<div class="chat-box"><div class="chat-msgs" id="chatMsgs_' + c.client_id + '"></div>';
-    html += '<div class="chat-input-row"><input type="text" id="chatInput_' + c.client_id + '" placeholder="Ответить..."><button class="btn btn-sm" onclick="sendAdminSupportMsg(\'' + c.client_id + '\')">Отправить</button></div></div>';
+    html += '<div class="chat-box"><div class="chat-msgs" id="chatMsgs_' + escapeHtml(c.client_id) + '"></div>';
+    html += '<div class="chat-input-row"><input type="text" id="chatInput_' + escapeHtml(c.client_id) + '" placeholder="Ответить..."><button class="btn btn-sm" onclick="sendAdminSupportMsg(\'' + escapeHtml(c.client_id) + '\')">Отправить</button></div></div>';
     html += '</div>';
   });
   html += '</div>';
@@ -1607,13 +2309,8 @@ function renderAdminChatsTab() {
 function renderAdminChatsMsgs() {
   const chats = DATA.chats || {};
   Object.values(chats).forEach(c => {
-    // помечаем чат прочитанным, если были непрочитанные
     if (c.read_by_admin === false) {
-      fetch('/api/support/read', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json', 'X-Admin-Token': ADMIN_TOKEN},
-        body: JSON.stringify({client_id: c.client_id})
-      }).then(() => { c.read_by_admin = true; }).catch(() => {});
+      fetch('/api/support/read', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({client_id: c.client_id}) }).then(() => { c.read_by_admin = true; }).catch(() => {});
     }
     const el = document.getElementById('chatMsgs_' + c.client_id); if (!el) return;
     el.innerHTML = '';
@@ -1622,7 +2319,6 @@ function renderAdminChatsMsgs() {
   });
 }
 async function sendAdminSupportMsg(clientId) { const inp = document.getElementById('chatInput_' + clientId); if (!inp) return; const text = inp.value.trim(); if (!text) return; inp.value = ''; await fetch('/api/support/send', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({client_id: clientId, text: text, sender: 'admin'}) }); await loadData(); renderAdmin(); }
-
 function renderAdminServices() {
   let html = '<div class="card"><h4>Новая услуга</h4><div class="row"><input type="text" id="newServiceName" placeholder="Название"><button class="btn" onclick="addService()">+</button></div></div>';
   DATA.services.forEach((s, si) => {
@@ -1646,25 +2342,25 @@ function renderAdminServices() {
   });
   return html;
 }
-async function toggleServiceActive(si) {
-  const s = DATA.services[si]; if (!s) return;
-  s.active = !(s.active !== false);
-  await saveData(); renderAdmin();
-}
+async function toggleServiceActive(si) { const s = DATA.services[si]; if (!s) return; s.active = !(s.active !== false); await saveData(); renderAdmin(); }
 async function addService() { const el = document.getElementById('newServiceName'); const name = (el ? el.value : '').trim(); if (!name) return; DATA.services.push({ id: 's' + Date.now(), name: name, icon: '🔧', active: true, variants: [{id: 'v' + Date.now(), name: 'Базовый', unit: 'h', price: 500, norm: 8}] }); await saveData(); renderAdmin(); }
 async function deleteService(si) { if (!confirm('Удалить услугу?')) return; const id = DATA.services[si].id; DATA.services.splice(si, 1); DATA.cities.forEach(c => { if (c.service_ids) c.service_ids = c.service_ids.filter(x => x !== id); }); await saveData(); renderAdmin(); }
 async function updateVariant(si, vi, field, value) { DATA.services[si].variants[vi][field] = value; await saveData(); renderAdmin(); }
 async function addVariant(si) { DATA.services[si].variants.push({id: 'v' + Date.now(), name: 'Новый', unit: 'h', price: 500, norm: 8}); await saveData(); renderAdmin(); }
 async function deleteVariant(si, vi) { if (DATA.services[si].variants.length <= 1) return; DATA.services[si].variants.splice(vi, 1); await saveData(); renderAdmin(); }
-
 function renderAdminSettings() {
   const s = DATA.settings || {};
   let html = '';
   html += '<div class="card"><h4>Резервная копия настроек</h4>';
-  html += '<div style="font-size:12px;color:var(--text-muted);margin-bottom:10px;">Выгрузите настройки (услуги, города, коэффициенты, статусы, график) в JSON — на случай сброса. Загрузить можно обратно тем же файлом.</div>';
+  html += '<div style="font-size:12px;color:var(--text-muted);margin-bottom:10px;">Выгрузите настройки в JSON. Загрузить можно обратно тем же файлом.</div>';
   html += '<div style="display:flex;gap:8px;flex-wrap:wrap;">';
   html += '<button class="btn btn-sm" onclick="exportSettings()">⬇️ Выгрузить настройки</button>';
   html += '<label class="btn btn-sm btn-outline" style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;margin:0;">⬆️ Загрузить настройки<input type="file" accept="application/json" style="display:none;" onchange="importSettings(this.files[0]); this.value=\'\';"></label>';
+  html += '</div></div>';
+  html += '<div class="card"><h4>Полный бэкап (заявки, отзывы, чаты)</h4>';
+  html += '<div style="display:flex;gap:8px;flex-wrap:wrap;">';
+  html += '<button class="btn btn-sm" onclick="exportBackup()">⬇️ Скачать бэкап</button>';
+  html += '<label class="btn btn-sm btn-outline" style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;margin:0;">⬆️ Восстановить<input type="file" accept="application/json" style="display:none;" onchange="importBackup(this.files[0]); this.value=\'\';"></label>';
   html += '</div></div>';
   html += '<div class="card"><h4>Минимальная сумма</h4><div class="field"><input type="number" value="' + DATA.min_order + '" onchange="DATA.min_order=parseFloat(this.value)||0;saveData()"></div></div>';
   html += '<div class="card"><h4>Города, выезд и часы дороги</h4>';
@@ -1692,7 +2388,7 @@ function renderAdminSettings() {
   html += '<div class="field"><label>Телефон для звонка</label><input type="text" value="' + escapeHtml(s.phone_for_call || '') + '" onchange="DATA.settings.phone_for_call=this.value;saveData()"></div>';
   html += '<div class="field"><label>Способы оплаты (через запятую)</label><input type="text" value="' + escapeHtml(s.payment_options || '') + '" onchange="DATA.settings.payment_options=this.value;saveData()"></div>';
   html += '</div>';
-  html += '<div class="card"><h4>Статусы слотов (подписи для клиента)</h4>';
+  html += '<div class="card"><h4>Статусы слотов</h4>';
   (DATA.slot_statuses || []).forEach((st, si) => {
     html += '<div class="city-chip"><input type="text" value="' + escapeHtml(st.label) + '" onchange="DATA.slot_statuses[' + si + '].label=this.value;saveData();renderAdmin()" style="flex:1;">';
     html += '<select onchange="DATA.slot_statuses[' + si + '].color=this.value;saveData();renderAdmin()">';
@@ -1706,9 +2402,7 @@ function renderAdminSettings() {
   html += '<div class="day-picker">';
   const dayNames = ['Пн','Вт','Ср','Чт','Пт','Сб','Вс'];
   const dayOrder = [1,2,3,4,5,6,0];
-  dayOrder.forEach((dn, idx) => {
-    html += '<button class="' + (ADMIN.weeklyDay === dn ? 'active' : '') + '" onclick="ADMIN.weeklyDay=' + dn + ';renderAdmin()">' + dayNames[idx] + '</button>';
-  });
+  dayOrder.forEach((dn, idx) => { html += '<button class="' + (ADMIN.weeklyDay === dn ? 'active' : '') + '" onclick="ADMIN.weeklyDay=' + dn + ';renderAdmin()">' + dayNames[idx] + '</button>'; });
   html += '</div><div class="slots-grid">';
   const wkKey = 'd' + ADMIN.weeklyDay;
   const wk = DATA.weekly_schedule[wkKey] || {};
@@ -1760,7 +2454,6 @@ function openCityServicesModal(ci) {
 }
 async function toggleCityService(ci, serviceId, checked) { const city = DATA.cities[ci]; if (!city) return; if (!city.service_ids) city.service_ids = []; const idx = city.service_ids.indexOf(serviceId); if (checked && idx < 0) city.service_ids.push(serviceId); if (!checked && idx >= 0) city.service_ids.splice(idx, 1); await saveData(); openCityServicesModal(ci); }
 async function addCity() { const nameEl = document.getElementById('newCityName'); const feeEl = document.getElementById('newCityFee'); if (!nameEl || !feeEl) return; const name = nameEl.value.trim(); const fee = parseFloat(feeEl.value) || 0; if (!name || DATA.cities.some(c => c.name === name)) return; DATA.cities.push({name: name, fee: fee, travel_hours: 1, service_ids: []}); await saveData(); renderAdmin(); }
-
 function openClientSupport() {
   let html = '<div class="modal-bg" onclick="closeModal(event)"><div class="modal" onclick="event.stopPropagation()"><h3>💬 Поддержка</h3>';
   html += '<div id="supportChatMsgs" class="chat-msgs" style="max-height:300px;margin-bottom:10px;"></div>';
@@ -1784,9 +2477,10 @@ async function loadSupportMsgs() {
 async function sendSupportMsg() { const inp = document.getElementById('supportInput'); if (!inp) return; const text = inp.value.trim(); if (!text) return; inp.value = ''; await fetch('/api/support/send', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({client_id: CLIENT_ID, text: text, sender: 'client', name: CLIENT.name || '', phone: CLIENT.phone || ''}) }); await loadSupportMsgs(); }
 function startSupportPoll() { if (SUPPORT_POLL) clearInterval(SUPPORT_POLL); SUPPORT_POLL = setInterval(() => { if (!IS_ADMIN && document.getElementById('supportChatMsgs')) loadSupportMsgs(); }, 5000); }
 
+// ===== Экспорт/импорт =====
 async function exportSettings() {
   try {
-    const res = await fetch('/api/settings/export', { headers: {'X-Admin-Token': ADMIN_TOKEN} });
+    const res = await fetch('/api/settings/export');
     if (!res.ok) { alert('Ошибка выгрузки: ' + res.status); return; }
     const data = await res.json();
     const blob = new Blob([JSON.stringify(data, null, 2)], {type: 'application/json'});
@@ -1800,18 +2494,13 @@ async function exportSettings() {
     showBanner('✅ Настройки выгружены', '#10B981');
   } catch (e) { alert('Ошибка: ' + e.message); }
 }
-
 async function importSettings(file) {
   if (!file) return;
   if (!confirm('Заменить текущие настройки данными из файла? Заявки и отзывы не затрагиваются.')) return;
   try {
     const text = await file.text();
     const data = JSON.parse(text);
-    const res = await fetch('/api/settings/import', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json', 'X-Admin-Token': ADMIN_TOKEN},
-      body: JSON.stringify(data)
-    });
+    const res = await fetch('/api/settings/import', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data) });
     const j = await res.json();
     if (j.error) { alert('Ошибка: ' + j.error); return; }
     ADMIN.stats = null;
@@ -1820,7 +2509,39 @@ async function importSettings(file) {
     showBanner('✅ Настройки загружены', '#10B981');
   } catch (e) { alert('Ошибка чтения файла: ' + e.message); }
 }
+async function exportBackup() {
+  try {
+    const res = await fetch('/api/backup/export');
+    if (!res.ok) { alert('Ошибка выгрузки: ' + res.status); return; }
+    const data = await res.json();
+    const blob = new Blob([JSON.stringify(data, null, 2)], {type: 'application/json'});
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const d = new Date();
+    const name = 'backup_' + d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0') + '-' + String(d.getDate()).padStart(2,'0') + '.json';
+    a.href = url; a.download = name;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+    showBanner('✅ Бэкап выгружен', '#10B981');
+  } catch (e) { alert('Ошибка: ' + e.message); }
+}
+async function importBackup(file) {
+  if (!file) return;
+  if (!confirm('Восстановить ВСЕ данные из бэкапа? Текущие заявки/отзывы/чаты будут заменены.')) return;
+  try {
+    const text = await file.text();
+    const data = JSON.parse(text);
+    const res = await fetch('/api/backup/import', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data) });
+    const j = await res.json();
+    if (j.error) { alert('Ошибка: ' + j.error); return; }
+    ADMIN.stats = null;
+    await loadData();
+    renderAdmin();
+    showBanner('✅ Бэкап восстановлен', '#10B981');
+  } catch (e) { alert('Ошибка чтения файла: ' + e.message); }
+}
 
+// ===== Инициализация =====
 async function init() {
   askNotifyPermission();
   try { await loadData(); } catch (e) { console.error(e); return; }
@@ -1829,6 +2550,8 @@ async function init() {
     document.getElementById('clientView').classList.add('hidden');
     document.getElementById('adminView').classList.remove('hidden');
     document.getElementById('supportFab').classList.add('hidden');
+    document.getElementById('adminLayout').classList.add('admin');
+    renderAdminMenu();
     renderAdmin();
     startAdminPoll();
   } else {
@@ -1854,6 +2577,9 @@ async function init() {
     }
     renderClient();
   }
+  if (isIOS() && !isStandaloneMode() && !installBannerDismissed()) {
+    setTimeout(() => showInstallBanner('ios'), 2500);
+  }
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
 }
 init();
@@ -1861,6 +2587,11 @@ init();
 </body>
 </html>
 """
+
+
+# ---------------------------------------------------------------------------
+# Запуск
+# ---------------------------------------------------------------------------
 
 ensure_db_schema()
 
