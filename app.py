@@ -45,21 +45,21 @@ def get_default_data():
         "weekly_schedule": {},
         "city_schedule": {},
         "services": [
-            {"id": "snow", "name": "Уборка снега", "icon": "❄️", "variants": [
+            {"id": "snow", "name": "Уборка снега", "icon": "❄️", "active": True, "variants": [
                 {"id": "snow_loose", "name": "Рыхлый снег", "unit": "m3", "price": 300, "norm": 15},
                 {"id": "snow_wet", "name": "Мокрый снег", "unit": "m3", "price": 500, "norm": 8}
             ]},
-            {"id": "grass", "name": "Покос травы", "icon": "🌿", "variants": [
+            {"id": "grass", "name": "Покос травы", "icon": "🌿", "active": True, "variants": [
                 {"id": "grass_normal", "name": "Обычная трава", "unit": "m2", "price": 15, "norm": 300},
                 {"id": "grass_weed", "name": "Бурьян", "unit": "m2", "price": 25, "norm": 150}
             ]},
-            {"id": "plow", "name": "Вспашка огорода", "icon": "🚜", "variants": [
+            {"id": "plow", "name": "Вспашка огорода", "icon": "🚜", "active": True, "variants": [
                 {"id": "plow_normal", "name": "Обычная земля", "unit": "m2", "price": 30, "norm": 200}
             ]},
-            {"id": "saw", "name": "Работа с бензопилой", "icon": "🪚", "variants": [
+            {"id": "saw", "name": "Работа с бензопилой", "icon": "🪚", "active": True, "variants": [
                 {"id": "saw_wood", "name": "Распил дров", "unit": "h", "price": 1000, "norm": 8}
             ]},
-            {"id": "custom", "name": "Своя задача", "icon": "✏️", "variants": [
+            {"id": "custom", "name": "Своя задача", "icon": "✏️", "active": True, "variants": [
                 {"id": "custom_hour", "name": "Почасовая работа", "unit": "h", "price": 800, "norm": 8}
             ]}
         ],
@@ -106,6 +106,7 @@ def migrate_data(data):
             if k not in data["settings"]: data["settings"][k] = v; changed = True
     for s in data.get("services", []):
         if "icon" not in s: s["icon"] = "🔧"; changed = True
+        if "active" not in s: s["active"] = True; changed = True
     for o in data.get("orders", []):
         if "city_fee" not in o: o["city_fee"] = 0; changed = True
         if "photos" not in o: o["photos"] = []; changed = True
@@ -352,6 +353,11 @@ def api_create_order():
     if not tasks: return jsonify({"error": "Нет задач"}), 400
     for t in tasks:
         sid = t.get("service_id")
+        # 1) услуга должна быть активной (не скрытой)
+        svc = next((s for s in data.get("services", []) if s.get("id") == sid), None)
+        if not svc or svc.get("active") is False:
+            return jsonify({"error": "Услуга скрыта"}), 400
+        # 2) услуга должна быть доступна в этом селе (если задан список)
         allowed = city.get("service_ids") or []
         if allowed and sid not in allowed:
             return jsonify({"error": "Услуга недоступна"}), 400
@@ -424,6 +430,18 @@ def api_cancel_order(order_id):
     o["updated_at"] = now_iso()
     o["read_by_admin"] = False
     o["change_log"] = o.get("change_log", []) + [{"time": o["updated_at"], "text": "Клиент отменил заявку", "by": "client"}]
+    save_data(data)
+    return jsonify({"status": "ok"})
+
+
+@app.route('/api/order/<int:order_id>/read', methods=['POST'])
+def api_order_read(order_id):
+    """Отметка заявки прочитанной (кнопка «✓ Прочитано» в админке)."""
+    if not is_admin_request(): return jsonify({"error": "Forbidden"}), 403
+    data = load_data()
+    o = next((x for x in data.get("orders", []) if x.get("id") == order_id), None)
+    if not o: return jsonify({"error": "Заявка не найдена"}), 404
+    o["read_by_admin"] = True
     save_data(data)
     return jsonify({"status": "ok"})
 
@@ -641,6 +659,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: var(--bg); color: var(--text); min-height: 100vh; transition: background 0.2s, color 0.2s; }
 .topbar { position: sticky; top: 0; z-index: 100; background: var(--card); border-bottom: 1px solid var(--border); padding: 10px 12px; display: flex; gap: 8px; align-items: center; justify-content: space-between; }
 .brand { font-size: 16px; font-weight: 700; color: var(--text); }
+.topbar-btns { display: flex; gap: 8px; align-items: center; }
 .theme-btn { width: 40px; height: 40px; border-radius: 10px; border: 1px solid var(--border); background: var(--card); color: var(--text); font-size: 18px; cursor: pointer; display: flex; align-items: center; justify-content: center; }
 .container { max-width: 720px; margin: 0 auto; padding: 16px 12px 100px; }
 .card { background: var(--card); border-radius: 16px; padding: 16px; margin-bottom: 14px; box-shadow: var(--shadow); border: 1px solid var(--border); }
@@ -653,6 +672,7 @@ select:focus, input:focus, textarea:focus { border-color: var(--accent); }
 .field { margin-bottom: 12px; }
 .btn { padding: 11px 18px; border-radius: 10px; border: none; font-size: 15px; font-weight: 600; cursor: pointer; transition: opacity 0.2s; background: var(--accent); color: #fff; }
 .btn:active { opacity: 0.8; }
+.btn:disabled { opacity: 0.5; cursor: not-allowed; }
 .btn-sm { padding: 7px 12px; font-size: 13px; }
 .btn-red { background: var(--danger); }
 .btn-green { background: #10B981; }
@@ -695,8 +715,10 @@ select:focus, input:focus, textarea:focus { border-color: var(--accent); }
 .status-pending { background: #FEF3C7; color: #92400E; } .status-confirmed { background: #D1FAE5; color: #065F46; } .status-rejected { background: #FEE2E2; color: #991B1B; } .status-done { background: #DBEAFE; color: #1E40AF; }
 [data-theme="dark"] .status-pending { background: #78350F; color: #FDE68A; } [data-theme="dark"] .status-confirmed { background: #064E3B; color: #6EE7B7; } [data-theme="dark"] .status-rejected { background: #7F1D1D; color: #FCA5A5; } [data-theme="dark"] .status-done { background: #1E3A8A; color: #BFDBFE; }
 .service-card { background: var(--card); border-radius: 14px; padding: 14px; margin-bottom: 12px; border: 1px solid var(--border); box-shadow: var(--shadow); }
-.service-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+.service-card.is-hidden { opacity: 0.55; }
+.service-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; gap: 8px; flex-wrap: wrap; }
 .service-head h4 { font-size: 15px; }
+.service-head-btns { display: flex; gap: 6px; }
 .variant-row { display: grid; grid-template-columns: 1fr 80px 70px 70px 30px; gap: 6px; margin-bottom: 8px; align-items: center; }
 .variant-row input, .variant-row select { padding: 7px 6px; font-size: 13px; }
 .variant-row .del-btn { padding: 6px; border-radius: 8px; border: none; background: var(--danger); color: #fff; cursor: pointer; font-size: 14px; }
@@ -779,7 +801,10 @@ select:focus, input:focus, textarea:focus { border-color: var(--accent); }
 <body>
 <div class="topbar">
   <div class="brand" id="brandTitle">__TITLE__</div>
-  <button class="theme-btn" onclick="toggleTheme()" id="themeBtn">🌙</button>
+  <div class="topbar-btns">
+    <button class="theme-btn hidden" id="installBtn" onclick="promptInstall()" title="Установить приложение">📲</button>
+    <button class="theme-btn" onclick="toggleTheme()" id="themeBtn">🌙</button>
+  </div>
 </div>
 <div class="container" id="clientView"></div>
 <div class="container hidden" id="adminView"></div>
@@ -803,6 +828,7 @@ let CLIENT_POLL = null;
 let SUPPORT_POLL = null;
 let REVIEW_STAR = 0;
 let REVIEW_PHOTOS = [];
+let DEFERRED_INSTALL_PROMPT = null;
 
 function getClientId() { let cid = localStorage.getItem('clientId'); if (!cid) { cid = 'c_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8); localStorage.setItem('clientId', cid); } return cid; }
 const CLIENT_ID = getClientId();
@@ -828,6 +854,31 @@ function showBanner(text, color) { const b = document.createElement('div'); b.cl
 function askNotifyPermission() { if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission().catch(() => {}); }
 function sysNotify(title, body) { if ('Notification' in window && Notification.permission === 'granted') { try { new Notification(title, {body: body}); } catch (e) {} } }
 
+// PWA install
+window.addEventListener('beforeinstallprompt', (e) => {
+  e.preventDefault();
+  DEFERRED_INSTALL_PROMPT = e;
+  const btn = document.getElementById('installBtn');
+  if (btn) btn.classList.remove('hidden');
+});
+window.addEventListener('appinstalled', () => {
+  DEFERRED_INSTALL_PROMPT = null;
+  const btn = document.getElementById('installBtn');
+  if (btn) btn.classList.add('hidden');
+  showBanner('✅ Приложение установлено', '#10B981');
+});
+async function promptInstall() {
+  if (!DEFERRED_INSTALL_PROMPT) {
+    alert('Установка недоступна в этом браузере. Откройте меню браузера → «Установить приложение» (или «На экран Домой»).');
+    return;
+  }
+  DEFERRED_INSTALL_PROMPT.prompt();
+  try {
+    const res = await DEFERRED_INSTALL_PROMPT.userChoice;
+    if (res.outcome === 'accepted') DEFERRED_INSTALL_PROMPT = null;
+  } catch (e) {}
+}
+
 async function loadData() {
   const res = await fetch('/api/data', { headers: IS_ADMIN ? {'X-Admin-Token': ADMIN_TOKEN} : {} });
   const d = await res.json();
@@ -851,7 +902,13 @@ function getVariant(sid, vid) { const s = getService(sid); return s ? s.variants
 function getCityObj(name) { return DATA.cities.find(c => c.name === name) || {name: name, fee: 0, travel_hours: 1, service_ids: []}; }
 function getCityFee(name) { return getCityObj(name).fee || 0; }
 function getTravelHours(cityName) { const c = DATA.cities.find(x => x.name === cityName); return (c && c.travel_hours) ? parseInt(c.travel_hours) || 1 : 1; }
-function getAvailableServices(cityName) { const city = getCityObj(cityName); const ids = city.service_ids || []; if (!ids.length) return DATA.services; return DATA.services.filter(s => ids.includes(s.id)); }
+function getAvailableServices(cityName) {
+  const city = getCityObj(cityName);
+  const ids = city.service_ids || [];
+  const active = (DATA.services || []).filter(s => s.active !== false);
+  if (!ids.length) return active;
+  return active.filter(s => ids.includes(s.id));
+}
 function unitLabel(u) { return { m3: '₽/м³', m2: '₽/м²', h: '₽/ч', sht: '₽/шт' }[u] || u; }
 function isUnknownVolumeMode(t) { const v = getVariant(t.serviceId, t.variantId); if (!v) return false; if (v.unit !== 'm3' && v.unit !== 'm2') return false; return t.unknownVolume; }
 function isManualTaskMode(t) { const v = getVariant(t.serviceId, t.variantId); if (!v) return false; return v.unit === 'h' || v.unit === 'sht'; }
@@ -890,7 +947,7 @@ function getDaySlots(date, clientCity) {
     for (let h = 5; h <= 23; h++) { if (sc[h] === 'closed') result[h] = {type: 'closed', statusId: sc[h + '_status'] || null}; else if (sc[h] && sc[h].statusId) result[h] = {type: 'closed', statusId: sc[h].statusId}; }
   }
   if (clientCity) { for (let h = 5; h <= 23; h++) { if (result[h].type === 'free' && isCityScheduleBlocked(date, h, clientCity)) result[h] = {type: 'closed', statusId: null}; } }
-  DATA.orders.forEach(o => {
+  (DATA.orders || []).forEach(o => {
     if (o.date === date && o.id !== (EDITING_ORDER ? EDITING_ORDER.id : -1)) {
       for (let h = o.start_hour; h < o.end_hour; h++) result[h] = {type: 'busy', order: o};
       const travel = o.travel_hours || 1;
@@ -900,6 +957,7 @@ function getDaySlots(date, clientCity) {
   if (date === todayStr()) { const nowHour = new Date().getHours(); for (let h = 5; h <= 23; h++) if (h <= nowHour && result[h].type === 'free') result[h] = {type: 'past'}; }
   return result;
 }
+
 function calcTotal() {
   const hours = calcHours(); const day = CLIENT.date ? dayOfWeek(CLIENT.date) : 0;
   let base = 0, coefAdd = 0, coefInfo = '';
@@ -914,11 +972,29 @@ function calcTotal() {
     } else if (isUnknownVolumeMode(t)) base += DATA.min_order;
     else { const vol = calcVolume(t); const tb = vol * v.price; base += tb; if (CLIENT.startHour !== null) { let coefSum = 0; const th = calcTaskHours(t); for (let i = 0; i < th; i++) { const m = multiplierFor(CLIENT.startHour + i, day, CLIENT.date); coefSum += (m - 1); } if (coefSum > 0) coefAdd += tb * (coefSum / th); } }
   });
-  let subtotal = base + coefAdd; let minApplied = false;
-  if (DATA.min_order > 0 && subtotal < DATA.min_order) { subtotal = DATA.min_order; minApplied = true; }
-  const fee = getCityFee(CLIENT.city); const total = Math.round(subtotal) + fee;
-  return {base, coef: coefAdd, total, hours, minApplied, fee, coefInfo};
+  let subtotal = base + coefAdd;
+  let minApplied = false;
+  if (DATA.min_order > 0 && subtotal < DATA.min_order) {
+    subtotal = DATA.min_order;
+    minApplied = true;
+  }
+  // Коэффициент применяется и к минималке
+  let minCoefAdd = 0;
+  if (minApplied && CLIENT.startHour !== null) {
+    const th = Math.max(1, hours);
+    let coefSum = 0;
+    for (let i = 0; i < th; i++) {
+      const m = multiplierFor(CLIENT.startHour + i, day, CLIENT.date);
+      coefSum += (m - 1);
+    }
+    if (coefSum > 0) minCoefAdd = subtotal * (coefSum / th);
+  }
+  subtotal += minCoefAdd;
+  const fee = getCityFee(CLIENT.city);
+  const total = Math.round(subtotal) + fee;
+  return {base, coef: coefAdd + minCoefAdd, total, hours, minApplied, fee, coefInfo};
 }
+
 function findContiguousFree(slots, start, n) { if (start < 5 || start + n - 1 > 23) return false; for (let i = 0; i < n; i++) if (slots[start + i].type !== 'free') return false; return true; }
 function formatPhone(raw) { let digits = (raw || '').replace(/\D/g, ''); if (!digits) return ''; if (digits[0] === '8') digits = '7' + digits.slice(1); if (digits[0] !== '7') digits = '7' + digits; digits = digits.slice(0, 11); let res = '+7'; if (digits.length > 1) res += ' (' + digits.slice(1, 4); if (digits.length >= 5) res += ') ' + digits.slice(4, 7); if (digits.length >= 8) res += '-' + digits.slice(7, 9); if (digits.length >= 10) res += '-' + digits.slice(9, 11); return res; }
 function onPhoneInput(el) { const f = formatPhone(el.value); el.value = f; CLIENT.phone = f; saveClientProfile(); }
@@ -1049,7 +1125,13 @@ function renderClient() {
   if (!CLIENT.city) CLIENT.city = DATA.cities[0]?.name || '';
   if (!CLIENT.date) CLIENT.date = tomorrowStr();
   const avail = getAvailableServices(CLIENT.city);
-  CLIENT.tasks.forEach(t => { if (!t.serviceId) { const first = avail[0]; if (first) { t.serviceId = first.id; t.variantId = first.variants[0]?.id || ''; } } });
+  CLIENT.tasks.forEach(t => {
+    if (t.serviceId && !avail.some(s => s.id === t.serviceId)) {
+      // услуга стала скрытой/недоступной — сбрасываем
+      t.serviceId = ''; t.variantId = '';
+    }
+    if (!t.serviceId) { const first = avail[0]; if (first) { t.serviceId = first.id; t.variantId = first.variants[0]?.id || ''; } }
+  });
   const day = CLIENT.date ? dayOfWeek(CLIENT.date) : 0;
   const travelH = getTravelHours(CLIENT.city);
   const s = DATA.settings || {};
@@ -1058,6 +1140,7 @@ function renderClient() {
   DATA.cities.forEach(c => { const label = c.fee > 0 ? (c.name + ' (+' + c.fee + ' ₽ выезд)') : c.name; html += '<option value="' + escapeHtml(c.name) + '"' + (c.name === CLIENT.city ? ' selected' : '') + '>' + escapeHtml(label) + '</option>'; });
   html += '</select></div></div>';
   html += '<div class="card"><h3><span class="step-num">2</span>Задачи</h3>';
+  if (!avail.length) html += '<div class="info-box">Сейчас нет доступных услуг для этого населённого пункта.</div>';
   CLIENT.tasks.forEach((t, idx) => { html += renderTaskCard(t, idx, avail, travelH); });
   html += '<button class="btn btn-outline" style="width:100%;" onclick="addTask()">+ Добавить задачу</button>';
   const h = calcHours();
@@ -1176,14 +1259,15 @@ async function refreshClientStatus(silent) {
     if (!res.ok) return;
     const st = await res.json();
     const oldStart = SUCCESS_ORDER.start_hour; const oldEnd = SUCCESS_ORDER.end_hour;
+    const oldStatus = SUCCESS_ORDER.status;
     SUCCESS_ORDER.start_hour = st.start_hour; SUCCESS_ORDER.end_hour = st.end_hour;
     SUCCESS_ORDER.status = st.status;
     if ((st.start_hour !== oldStart || st.end_hour !== oldEnd) && !silent) { showBanner('⏰ Время изменено: ' + st.start_hour + ':00–' + st.end_hour + ':00', '#F59E0B'); beep(); sysNotify('Заявка #' + SUCCESS_ORDER.number, 'Время изменено'); }
     const tEl = document.getElementById('succTime'); if (tEl) tEl.textContent = st.start_hour + ':00 – ' + st.end_hour + ':00';
-    if ((st.status === 'done' || st.status === 'rejected') && SUCCESS_ORDER.status !== st.status) {
+    if ((st.status === 'done' || st.status === 'rejected') && oldStatus !== st.status) {
       SUCCESS_ORDER.status = st.status;
-      showBanner(st.status === 'done' ? '✅ Заявка выполнена' : '❌ Заявка отменена', st.status === 'done' ? '#10B981' : '#EF4444');
-      beep(); sysNotify('Заявка #' + SUCCESS_ORDER.number, st.status === 'done' ? 'Выполнена' : 'Отменена');
+      showBanner(st.status === 'done' ? '✅ Заявка выполнена' : '❌ Заявка отменена администратором', st.status === 'done' ? '#10B981' : '#EF4444');
+      beep(); sysNotify('Заявка #' + SUCCESS_ORDER.number, st.status === 'done' ? 'Выполнена' : 'Отменена администратором');
       localStorage.removeItem('activeOrderId');
       renderSuccessScreen();
     }
@@ -1350,7 +1434,7 @@ function renderAdminOrders() {
     let actionsHtml = '<div class="order-actions">';
     if (st === 'pending') { actionsHtml += '<button class="btn btn-green btn-sm" onclick="confirmOrder(' + o.id + ')">✓ Подтвердить</button><button class="btn btn-red btn-sm" onclick="rejectOrder(' + o.id + ')">Отклонить</button>'; }
     else if (st === 'confirmed') { actionsHtml += '<button class="btn btn-green btn-sm" onclick="markDone(' + o.id + ')">✓ Выполнено</button><button class="btn btn-sm" onclick="openMoveOrder(' + o.id + ')">Перенести</button><button class="btn btn-red btn-sm" onclick="rejectOrder(' + o.id + ')">Отменить</button>'; }
-    else { actionsHtml += '<button class="btn btn-red btn-sm" onclick="rejectOrder(' + o.id + ')">Удалить</button>'; }
+    else { actionsHtml += '<button class="btn btn-red btn-sm" onclick="deleteOrder(' + o.id + ')">Удалить</button>'; }
     actionsHtml += '</div>';
     const travelH = o.travel_hours || 1;
     html += '<div class="order-card">';
@@ -1437,7 +1521,26 @@ async function deleteReview(id) { if (!confirm('Удалить отзыв?')) re
 async function markRead(id) { await fetch('/api/order/' + id + '/read', { method: 'POST', headers: {'X-Admin-Token': ADMIN_TOKEN} }); await loadData(); renderAdmin(); }
 async function confirmOrder(id) { const o = DATA.orders.find(x => x.id === id); if (!o) return; o.status = 'confirmed'; await saveData(); renderAdmin(); }
 async function markDone(id) { const o = DATA.orders.find(x => x.id === id); if (!o) return; o.status = 'done'; o.active = false; o.updated_at = new Date().toISOString(); await saveData(); renderAdmin(); }
-async function rejectOrder(id) { if (!confirm('Удалить заявку?')) return; DATA.orders = DATA.orders.filter(o => o.id !== id); await saveData(); renderAdmin(); }
+// Отмена админом: НЕ удаляем, а помечаем rejected — клиент получит уведомление
+async function rejectOrder(id) {
+  if (!confirm('Отменить заявку? Клиент получит уведомление.')) return;
+  const o = DATA.orders.find(x => x.id === id);
+  if (!o) return;
+  o.status = 'rejected';
+  o.active = false;
+  o.updated_at = new Date().toISOString();
+  o.read_by_admin = true;
+  o.change_log = (o.change_log || []).concat([{ time: o.updated_at, text: 'Администратор отменил заявку', by: 'admin' }]);
+  await saveData();
+  renderAdmin();
+}
+// Окончательное удаление (только для уже закрытых заявок)
+async function deleteOrder(id) {
+  if (!confirm('Удалить заявку навсегда?')) return;
+  DATA.orders = DATA.orders.filter(o => o.id !== id);
+  await saveData();
+  renderAdmin();
+}
 function renderAdminSchedule() {
   let html = '<div class="card"><label>Дата</label><input type="date" value="' + ADMIN.scheduleDate + '" onchange="ADMIN.scheduleDate=this.value;renderAdmin()"></div>';
   html += '<div class="card" style="background:var(--yellow);color:var(--yellow-text);font-size:13px;">ℹ️ 🚗 Жёлтые плитки — время на дорогу. На плитках указано село.</div>';
@@ -1504,6 +1607,14 @@ function renderAdminChatsTab() {
 function renderAdminChatsMsgs() {
   const chats = DATA.chats || {};
   Object.values(chats).forEach(c => {
+    // помечаем чат прочитанным, если были непрочитанные
+    if (c.read_by_admin === false) {
+      fetch('/api/support/read', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json', 'X-Admin-Token': ADMIN_TOKEN},
+        body: JSON.stringify({client_id: c.client_id})
+      }).then(() => { c.read_by_admin = true; }).catch(() => {});
+    }
     const el = document.getElementById('chatMsgs_' + c.client_id); if (!el) return;
     el.innerHTML = '';
     (c.messages || []).forEach(m => { const d = document.createElement('div'); d.className = 'chat-msg ' + (m.sender === 'admin' ? 'admin' : 'client'); d.innerHTML = '<span class="who">' + (m.sender === 'admin' ? 'Вы' : 'Клиент') + '</span>' + escapeHtml(m.text); el.appendChild(d); });
@@ -1511,10 +1622,17 @@ function renderAdminChatsMsgs() {
   });
 }
 async function sendAdminSupportMsg(clientId) { const inp = document.getElementById('chatInput_' + clientId); if (!inp) return; const text = inp.value.trim(); if (!text) return; inp.value = ''; await fetch('/api/support/send', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({client_id: clientId, text: text, sender: 'admin'}) }); await loadData(); renderAdmin(); }
+
 function renderAdminServices() {
   let html = '<div class="card"><h4>Новая услуга</h4><div class="row"><input type="text" id="newServiceName" placeholder="Название"><button class="btn" onclick="addService()">+</button></div></div>';
   DATA.services.forEach((s, si) => {
-    html += '<div class="service-card"><div class="service-head"><h4>' + (s.icon || '🔧') + ' ' + escapeHtml(s.name) + '</h4><button class="btn btn-red btn-sm" onclick="deleteService(' + si + ')">Удалить</button></div>';
+    const hidden = s.active === false;
+    html += '<div class="service-card' + (hidden ? ' is-hidden' : '') + '">';
+    html += '<div class="service-head"><h4>' + (s.icon || '🔧') + ' ' + escapeHtml(s.name) + (hidden ? ' <span style="color:var(--text-muted);font-size:12px;">(скрыта)</span>' : '') + '</h4>';
+    html += '<div class="service-head-btns">';
+    html += '<button class="btn btn-sm btn-outline" onclick="toggleServiceActive(' + si + ')">' + (hidden ? '👁 Показать' : '🙈 Скрыть') + '</button>';
+    html += '<button class="btn btn-red btn-sm" onclick="deleteService(' + si + ')">Удалить</button>';
+    html += '</div></div>';
     s.variants.forEach((v, vi) => {
       html += '<div class="variant-row">';
       html += '<input type="text" value="' + escapeHtml(v.name) + '" onchange="updateVariant(' + si + ',' + vi + ',\'name\',this.value)">';
@@ -1528,11 +1646,17 @@ function renderAdminServices() {
   });
   return html;
 }
-async function addService() { const el = document.getElementById('newServiceName'); const name = (el ? el.value : '').trim(); if (!name) return; DATA.services.push({ id: 's' + Date.now(), name: name, icon: '🔧', variants: [{id: 'v' + Date.now(), name: 'Базовый', unit: 'h', price: 500, norm: 8}] }); await saveData(); renderAdmin(); }
+async function toggleServiceActive(si) {
+  const s = DATA.services[si]; if (!s) return;
+  s.active = !(s.active !== false);
+  await saveData(); renderAdmin();
+}
+async function addService() { const el = document.getElementById('newServiceName'); const name = (el ? el.value : '').trim(); if (!name) return; DATA.services.push({ id: 's' + Date.now(), name: name, icon: '🔧', active: true, variants: [{id: 'v' + Date.now(), name: 'Базовый', unit: 'h', price: 500, norm: 8}] }); await saveData(); renderAdmin(); }
 async function deleteService(si) { if (!confirm('Удалить услугу?')) return; const id = DATA.services[si].id; DATA.services.splice(si, 1); DATA.cities.forEach(c => { if (c.service_ids) c.service_ids = c.service_ids.filter(x => x !== id); }); await saveData(); renderAdmin(); }
 async function updateVariant(si, vi, field, value) { DATA.services[si].variants[vi][field] = value; await saveData(); renderAdmin(); }
 async function addVariant(si) { DATA.services[si].variants.push({id: 'v' + Date.now(), name: 'Новый', unit: 'h', price: 500, norm: 8}); await saveData(); renderAdmin(); }
 async function deleteVariant(si, vi) { if (DATA.services[si].variants.length <= 1) return; DATA.services[si].variants.splice(vi, 1); await saveData(); renderAdmin(); }
+
 function renderAdminSettings() {
   const s = DATA.settings || {};
   let html = '';
@@ -1630,12 +1754,13 @@ function openCityServicesModal(ci) {
   const selected = new Set(city.service_ids || []);
   let html = '<div class="modal-bg" onclick="closeModal(event)"><div class="modal" onclick="event.stopPropagation()"><h3>Услуги для «' + escapeHtml(city.name) + '»</h3>';
   html += '<div style="font-size:12px;color:var(--text-muted);margin-bottom:8px;">Если ничего не выбрано — доступны все услуги.</div><div style="display:flex;flex-direction:column;gap:6px;margin-bottom:12px;">';
-  DATA.services.forEach(s => { const checked = selected.has(s.id); html += '<label class="toggle-label" style="margin-bottom:0;"><input type="checkbox"' + (checked ? ' checked' : '') + ' onchange="toggleCityService(' + ci + ', \'' + s.id + '\', this.checked)"><span>' + (s.icon || '🔧') + ' ' + escapeHtml(s.name) + '</span></label>'; });
+  DATA.services.forEach(s => { const checked = selected.has(s.id); html += '<label class="toggle-label" style="margin-bottom:0;"><input type="checkbox"' + (checked ? ' checked' : '') + ' onchange="toggleCityService(' + ci + ', \'' + s.id + '\', this.checked)"><span>' + (s.icon || '🔧') + ' ' + escapeHtml(s.name) + (s.active === false ? ' (скрыта)' : '') + '</span></label>'; });
   html += '</div><button class="btn" style="width:100%;" onclick="closeModal()">Готово</button></div></div>';
   document.getElementById('modalRoot').innerHTML = html;
 }
 async function toggleCityService(ci, serviceId, checked) { const city = DATA.cities[ci]; if (!city) return; if (!city.service_ids) city.service_ids = []; const idx = city.service_ids.indexOf(serviceId); if (checked && idx < 0) city.service_ids.push(serviceId); if (!checked && idx >= 0) city.service_ids.splice(idx, 1); await saveData(); openCityServicesModal(ci); }
 async function addCity() { const nameEl = document.getElementById('newCityName'); const feeEl = document.getElementById('newCityFee'); if (!nameEl || !feeEl) return; const name = nameEl.value.trim(); const fee = parseFloat(feeEl.value) || 0; if (!name || DATA.cities.some(c => c.name === name)) return; DATA.cities.push({name: name, fee: fee, travel_hours: 1, service_ids: []}); await saveData(); renderAdmin(); }
+
 function openClientSupport() {
   let html = '<div class="modal-bg" onclick="closeModal(event)"><div class="modal" onclick="event.stopPropagation()"><h3>💬 Поддержка</h3>';
   html += '<div id="supportChatMsgs" class="chat-msgs" style="max-height:300px;margin-bottom:10px;"></div>';
@@ -1689,6 +1814,7 @@ async function importSettings(file) {
     });
     const j = await res.json();
     if (j.error) { alert('Ошибка: ' + j.error); return; }
+    ADMIN.stats = null;
     await loadData();
     renderAdmin();
     showBanner('✅ Настройки загружены', '#10B981');
